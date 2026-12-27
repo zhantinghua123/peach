@@ -1416,6 +1416,23 @@ class DetailProjectionTests(unittest.TestCase):
         self.assertTrue(stale['items'], '已有旧快照时刷新失败仍展示旧评论并提示缓存时间')
         self.assertNotIn('作品资料', stale['message'])
 
+    def test_q_jav_reviews_route_dispatches_inside_account_session_scope(self):
+        from peach import scraping_access, web_router
+
+        self.assertIn("/api/jav/reviews", web_router.ACCOUNT_ROUTES)
+        seen = []
+
+        def handler(contract, args):
+            seen.append(scraping_access.sends_cookie("javdb"))
+            return {"ok": True, "items": [], "more": False, "page": 1, "message": ""}
+
+        self.assertFalse(scraping_access.sends_cookie("javdb"))
+        with patch.dict(web_router.GET_HANDLERS, {"/api/jav/reviews": handler}):
+            result = web_router.dispatch_api_get(self.contract, "/api/jav/reviews", {"code": "EXM-001"})
+        self.assertTrue(result["ok"])
+        self.assertEqual(seen, [True], '用户点开评论路由时须在 with_account() 会话范围内派发')
+        self.assertFalse(scraping_access.sends_cookie("javdb"))
+
     def test_invalid_identity_and_image_are_rejected_before_network(self):
         with patch('peach.web_jav_detail.PUBLIC_API.movie') as movie:
             with self.assertRaises(ValueError):
