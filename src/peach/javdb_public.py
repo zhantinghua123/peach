@@ -311,7 +311,8 @@ class PublicAPI:
     def page_reader(self, reader):
         """接口要求登录时，搜索与作品资料由 `reader(path)` 读 javdb.com 网页（`sources.javdb.page_reader`）。
 
-        读取由调用方给：网页带用户的 Cookie、按 javdb.com 的主机间隔与来源冷却走，这些都不在本模块。
+        读取由调用方给，进入回退时在 `with_account()` 里带上已保存的 JavDB 会话；
+        javdb.com 的主机间隔与来源冷却由网页传输侧处理，不在本模块。
         没给读取的调用（刮削那一问）照旧报未取得，由它自己的详情页那条路接手（ADR-0160）。
         """
         token = self.page_context.set(reader)
@@ -321,11 +322,11 @@ class PublicAPI:
             self.page_context.reset(token)
 
     def _login_walled(self, ask, path, parse):
-        """搜索与作品资料：接口答就用接口；要求登录时改读网页，评论与磁链不经这里、照常问接口。
+        """搜索与作品资料：接口答就用接口；要求登录时改读带已保存会话的网页，评论与磁链不经这里。
 
         网页那一站在冷却或本趟预算用完时（`SourcePaused`）交 `PublicSourcePaused`，沿用旧快照、不往外冒。
         """
-        from .scraping_access import SourcePaused
+        from .scraping_access import SourcePaused, with_account
         from .sources.base import SourceFailure
         if self.clock() >= self.login_until:
             try:
@@ -336,7 +337,9 @@ class PublicAPI:
         if reader is None:
             raise PublicLoginRequired(_UNAVAILABLE)
         try:
-            return parse(reader(path))
+            # 匿名接口已被拒登，搜索页匿名也常回 403 或登录墙；网页回退在 with_account 里带已保存 Cookie。
+            with with_account():
+                return parse(reader(path))
         except SourcePaused as error:
             raise PublicSourcePaused(*relay_args(error)) from error
         except (OSError, ValueError, TypeError, AttributeError, KeyError, SourceFailure) as error:

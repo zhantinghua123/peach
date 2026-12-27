@@ -6,6 +6,7 @@ import os
 import tempfile
 import threading
 import time
+import urllib.request
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -23,6 +24,23 @@ from peach.web_jav_detail import (JAV_ACTOR_IMAGE_MAX_AGE, JAV_IMAGE_MAX_AGE, ja
 from peach.web_state import WebContract
 from peach.web_router import dispatch_api_get
 from support.ledger import fresh_ledger
+
+
+class _PageStreamResponse:
+    def __init__(self, body: bytes, url: str):
+        self.status_code = 200
+        self.headers = {"content-type": "text/html; charset=utf-8"}
+        self._body = body
+        self.url = url
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+    def iter_content(self):
+        yield self._body
 
 
 class PublicProtocolTests(unittest.TestCase):
@@ -453,6 +471,52 @@ class PublicProtocolTests(unittest.TestCase):
         self.assertEqual(api.paused_until, 0.0, '评论与磁链端点不跟着冷却')
         with api.page_reader(self.pages):
             self.assertEqual(api.movie('EXM-001')['id'], 'Exact')
+
+    def test_login_wall_page_fallback_reads_pages_with_account_session_scope(self):
+        from peach import scraping_access
+
+        api = self.login_walled_api()
+        seen = []
+
+        def reader(path):
+            seen.append((path, scraping_access.sends_cookie('javdb')))
+            return self.LOGIN_SEARCH
+
+        self.assertFalse(scraping_access.sends_cookie('javdb'))
+        with api.page_reader(reader):
+            self.assertEqual([row['id'] for row in api.search_movies('EXM-001')], ['Exact', 'Other'])
+            self.assertFalse(scraping_access.sends_cookie('javdb'), '网页读取结束后会话范围要还原')
+        self.assertFalse(scraping_access.sends_cookie('javdb'))
+        self.assertEqual(seen, [('/search?q=EXM-001&f=all', True)])
+
+    def test_login_wall_page_reader_sends_saved_javdb_cookie_without_account_route(self):
+        from curl_cffi.requests import Session
+        from peach import scraping_access
+        from peach.scripting import HostLimiter
+        from peach.sources.javdb import page_reader
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            scraping_access.save(root, 'javdb', {'cookie': '_jdb_session=dummy-page-cookie', 'network': 'direct'})
+            api = self.login_walled_api()
+            sent = []
+
+            def fake_stream(session, method, url, **_kwargs):
+                cookie_req = urllib.request.Request(url, method=method)
+                session.cookies.jar.add_cookie_header(cookie_req)
+                sent.append((urlsplit(url).path, cookie_req.get_header('Cookie')))
+                body = self.LOGIN_SEARCH if urlsplit(url).path == '/search' else self.LOGIN_DETAIL
+                return _PageStreamResponse(body.encode('utf-8'), url)
+
+            with patch.object(Session, 'stream', fake_stream), \
+                    patch('httpx.Client.stream', side_effect=AssertionError('网页回退不应再走 httpx 直连')), \
+                    patch.object(HostLimiter, 'wait', return_value=None):
+                self.assertFalse(scraping_access.sends_cookie('javdb'))
+                with page_reader(root) as reader, api.page_reader(reader):
+                    movie = api.movie('EXM-001')
+            self.assertEqual(movie['id'], 'Exact')
+            self.assertEqual(sent, [('/search', '_jdb_session=dummy-page-cookie'),
+                                    ('/v/Exact', '_jdb_session=dummy-page-cookie')])
 
     def test_login_walled_resource_api_uses_the_work_page_and_recognises_an_explicit_empty_list(self):
         from peach.javdb_public import PublicLoginRequired
