@@ -127,7 +127,7 @@
 
 ### 配额与机器人判定分开处理
 
-javdb 网页在 Cloudflare 后面会按 TLS 指纹拦普通 HTTP 客户端，因此 `SourceTransport` 对 `javdb` 用 `curl_cffi` 模拟 Chrome 指纹（`JAVDB_IMPERSONATE`）读取，Cookie 仍只在 `with_account()` 里带上。javdb 的 403 仍按「这个出口发得太快」处理，是按出口 IP 计的配额，换出口只是换一条线路重新计配额。其他来源的 Cloudflare 与验证墙判的是「你是不是机器人」，伪装成另一种客户端的路一律放弃，只走本机浏览器（[ADR-0065](../adr/0065-cloudflare-sources-load-in-the-local-browser.md)）。配额本身照守：来源下限不许压，撞 403 整个来源收工，不在封禁期里换着节点连打。
+javdb 网页在 Cloudflare 后面会按 TLS 指纹拦普通 HTTP 客户端，因此 `SourceTransport` 对 `javdb` 用 `curl_cffi` 模拟 Chrome 指纹（`JAVDB_IMPERSONATE`）读取，Cookie 仍只在 `with_account()` 里带上。该指纹会话的请求 `User-Agent` 统一用 `JAVDB_CURL_USER_AGENT`，其 Chrome 大版本与 `JAVDB_IMPERSONATE` 一致（`user_agent.py` 登记；锁定的 `curl_cffi` 版本没有与整站 `USER_AGENT` 大版本相同的 `impersonate` 目标时，整站 `USER_AGENT` 仍保留给 ADR-0060 的 FC2PPV-DB、JAVten 等来源）。带 `cf_clearance` 的 Cookie 若来自其他 Chrome 大版本或不同出口，不保证能通过 Cloudflare 验证；未过验证或回 403/挑战页时按来源现有的挑战冷却、403 冷却与鉴权分档如实上报，提示用户重新登录或更新 Cookie，不承诺贴 Cookie 必过。javdb 的 403 仍按「这个出口发得太快」处理，是按出口 IP 计的配额，换出口只是换一条线路重新计配额。其他来源的 Cloudflare 与验证墙判的是「你是不是机器人」，伪装成另一种客户端的路一律放弃，只走本机浏览器（[ADR-0065](../adr/0065-cloudflare-sources-load-in-the-local-browser.md)）。配额本身照守：来源下限不许压，撞 403 整个来源收工，不在封禁期里换着节点连打。
 
 - 维护者脚本经 `page_cache.Site` 的 `via_proxy` 出网时，HTTPX 只读环境代理，不保证读取系统代理或 PAC；应用路由与实际出口要分开验证。
 - 维护者目录采集对 javdb 的限速与撞墙即停规则见 [维护者采集脚本](../maintain/HARVESTS.md)。

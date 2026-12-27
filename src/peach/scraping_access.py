@@ -27,6 +27,7 @@ from .follow_secrets import CredentialStore
 from . import browser_transport, peach_proxy
 from .http import CurlCffiTransport, HttpRequest, HttpxTransport
 from .scripting import HostLimiter, USER_AGENT, host_under, hostname_of
+from .user_agent import JAVDB_CURL_USER_AGENT
 from .fsutil import atomic_write_text
 from .metadata import RelayableError
 from .user_messages import UserValueError
@@ -562,7 +563,8 @@ def curl_client_for(root: Path, source: str, *, session: bool = False,
                if values.get("network") == "direct" else peach_proxy.curl_options(root))
     cookies = cookie_jar(values, source) if session else None
     return curl_requests.Session(impersonate=impersonate, cookies=cookies,
-                                 headers={"User-Agent": USER_AGENT}, **network)
+                                 headers={"User-Agent": JAVDB_CURL_USER_AGENT if source == "javdb" else USER_AGENT},
+                                 **network)
 
 
 def _javdb_web_url(url: str) -> bool:
@@ -698,6 +700,12 @@ class SourceTransport:
             headers = {key: value for key, value in request.headers.items() if key.lower() != "accept-language"}
             request = HttpRequest(request.method, request.url,
                                   {**headers, "Accept-Language": "zh-CN,zh;q=0.9"}, request.body)
+        elif source == "javdb":
+            # `_fetch` 等调用方默认塞整站 `USER_AGENT`（如 Chrome 153），与 `JAVDB_IMPERSONATE` 大版本错位时
+            # 会撞 Cloudflare 指纹一致性风控；匿名池与账号池都在这一层统一换成 `JAVDB_CURL_USER_AGENT`。
+            headers = {key: value for key, value in request.headers.items() if key.lower() != "user-agent"}
+            request = HttpRequest(request.method, request.url,
+                                  {**headers, "User-Agent": JAVDB_CURL_USER_AGENT}, request.body)
         spent = self.exhausted()
         if spent:
             raise SourceBudgetExhausted(spent)

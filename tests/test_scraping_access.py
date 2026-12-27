@@ -870,6 +870,100 @@ class ScrapingAccessTests(unittest.TestCase):
         self.assertFalse(proxied.session.trust_env)
         self.assertEqual(proxied.session.proxies.get("all"), "http://127.0.0.1:17890")
 
+    def test_javdb_curl_user_agent_matches_impersonate_major_version(self):
+        import re
+        from curl_cffi.requests.impersonate import BrowserType
+        from peach import scraping_access
+        from peach.user_agent import JAVDB_CURL_USER_AGENT, USER_AGENT
+
+        imp_match = re.fullmatch(r"chrome(\d+)(?:_[a-z]+)?", scraping_access.JAVDB_IMPERSONATE)
+        self.assertIsNotNone(imp_match, scraping_access.JAVDB_IMPERSONATE)
+        self.assertIn(scraping_access.JAVDB_IMPERSONATE, BrowserType.__members__)
+        major = imp_match.group(1)
+        ua_match = re.search(r"Chrome/(\d+)\.0\.0\.0", JAVDB_CURL_USER_AGENT)
+        self.assertIsNotNone(ua_match, JAVDB_CURL_USER_AGENT)
+        self.assertEqual(ua_match.group(1), major, 'curl_cffi impersonate 大版本必须与 JavDB 指纹 UA 大版本一致')
+        self.assertEqual(JAVDB_CURL_USER_AGENT,
+                         re.sub(r"Chrome/\d+\.0\.0\.0", f"Chrome/{major}.0.0.0", USER_AGENT))
+
+        session = scraping_access.curl_client_for(self.root, "javdb", session=False)
+        try:
+            self.assertEqual(session.headers.get("User-Agent"), JAVDB_CURL_USER_AGENT)
+            self.assertEqual(len(session.cookies), 0)
+        finally:
+            session.close()
+
+    def test_javdb_curl_both_pools_override_caller_user_agent_and_keep_cookie_scope(self):
+        from peach.http import CurlCffiTransport
+        from peach.user_agent import JAVDB_CURL_USER_AGENT, USER_AGENT
+
+        save(self.root, "javdb", {"cookie": "_jdb_session=dummy-ua-cookie", "network": "direct"})
+        wall = '<form class="auth-view"><input type="password"></form>'
+        seen_headers = []
+
+        def respond(outbound):
+            cookie = outbound.headers.get("cookie")
+            seen_headers.append((outbound.headers.get("user-agent"), cookie))
+            return httpx.Response(200, text=wall if not cookie else "content")
+
+        created = []
+        with _patched_curl_sessions(respond, created), \
+                patch("peach.scraping_access._JAVDB_ACCOUNT_LIMITER"):
+            transport = SourceTransport(self.root, javdb_account_fallback=True, allow_browser=False)
+            self.addCleanup(transport.close)
+            # 模拟 _fetch 传入整站 USER_AGENT（如 Chrome/153）作为请求头，传输层须覆盖为指纹匹配的 UA。
+            response = transport(HttpRequest("GET", "https://javdb.com/v/restricted", {"User-Agent": USER_AGENT}), 3, 4096)
+            self.assertEqual(response.body, b"content")
+            self.assertEqual(len(seen_headers), 2, '匿名页面先取一次，登录墙后用账号池再试一次')
+            self.assertTrue(all(ua == JAVDB_CURL_USER_AGENT for ua, _cookie in seen_headers), seen_headers)
+            self.assertIsNone(seen_headers[0][1], '匿名池请求不能带账号 Cookie')
+            self.assertIn("_jdb_session=dummy-ua-cookie", seen_headers[1][1])
+            self.assertEqual(len(created[0].cookies), 0)
+            self.assertIn("javdb", transport.transports)
+            self.assertIn("javdb:account", transport.transports)
+            for pool in ("javdb", "javdb:account"):
+                pool_transport = transport.transports[pool]
+                self.assertIsInstance(pool_transport, CurlCffiTransport)
+                self.assertTrue(pool_transport._httpx_errors, f'{pool} 池必须开启 httpx_errors 映射')
+
+            # 非 javdb 来源不被改动 UA，仍走整站 USER_AGENT。
+            non_javdb = []
+            transport.transports["dmm"] = lambda req, _t, _m: (
+                non_javdb.append(req.headers.get("User-Agent")) or HttpResponse(200, {}, b"ok"))
+            transport(HttpRequest("GET", "https://pics.dmm.co.jp/x", {"User-Agent": USER_AGENT}), 1, 100)
+            self.assertEqual(non_javdb, [USER_AGENT])
+
+    def test_javdb_curl_35_and_timeout_do_not_leak_raw_oserror_from_both_pools(self):
+        from curl_cffi.requests.exceptions import CurlError
+        from peach import scraping_access
+
+        save(self.root, "javdb", {"cookie": "_jdb_session=dummy-curl35", "network": "direct"})
+        wall = '<form class="auth-view"><input type="password"></form>'
+        for code in (35, 28):
+            with self.subTest(code=code):
+                def respond(outbound, code=code):
+                    # 匿名请求回登录墙触发账号池后备；账号池请求抛 libcurl 35 / 28 错误。
+                    if not outbound.headers.get("cookie"):
+                        return httpx.Response(200, text=wall)
+                    return CurlError("curl transport failure", code=code)
+
+                with _patched_curl_sessions(respond), \
+                        patch("peach.scraping_access._JAVDB_ACCOUNT_LIMITER"):
+                    transport = SourceTransport(self.root, javdb_account_fallback=True, allow_browser=False)
+                    self.addCleanup(transport.close)
+                    with self.assertRaises(httpx.TransportError) as caught:
+                        transport(HttpRequest("GET", "https://javdb.com/v/restricted", {}), 3, 4096)
+                    self.assertNotIsInstance(caught.exception, OSError)
+                    self.assertFalse(scraping_access.sends_cookie("javdb"))
+
+                # 匿名池自身直接撞 curl 错误同样翻成 httpx.TransportError，不漏裸 OSError。
+                with _patched_curl_sessions(lambda _outbound, code=code: CurlError("curl failure", code=code)):
+                    anon_transport = SourceTransport(self.root, allow_browser=False)
+                    self.addCleanup(anon_transport.close)
+                    with self.assertRaises(httpx.TransportError) as anon_caught:
+                        anon_transport(HttpRequest("GET", "https://javdb.com/", {}), 3, 4096)
+                    self.assertNotIsInstance(anon_caught.exception, OSError)
+
     def test_javdb_curl_network_failures_use_get_retry_backoff(self):
         from curl_cffi.requests.exceptions import CurlError
         from peach import jav_cover_fetch
