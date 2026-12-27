@@ -1532,6 +1532,7 @@
       "performerAvatarMissing": "Performer avatar does not exist",
       "previewImageMissing": "Preview image does not exist",
       "unavailable": "Metadata not found. Try again later",
+      "reviewsUnavailable": "Couldn't load JavDB reviews. Try again later, or check JavDB sign-in or verification in Sources if it keeps failing",
       "unrecognizedFormat": "The metadata source's format wasn't recognized",
       "identityMismatch": "The source's video identity doesn't match",
       "imageUnavailable": "Image not found"

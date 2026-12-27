@@ -538,6 +538,152 @@ class PublicProtocolTests(unittest.TestCase):
         self.assertEqual([item['info_hash'] for item in result['items']], ['a' * 40])
         self.assertEqual(result['warnings'], [])
 
+    def upgrade_all_api(self):
+        """所有 App API 端点（含评论与磁链）都回 UpgradeRequired 的测试接口。"""
+        self.upgrade_api_urls = []
+
+        def transport(request, *_):
+            self.upgrade_api_urls.append(request.url)
+            payload = {'success': 0, 'action': 'UpgradeRequired', 'message': '請更新 App 到最新版本後再試', 'data': None}
+            return HttpResponse(200, {}, json.dumps(payload).encode())
+
+        api = PublicAPI(transport, sleeper=lambda _: None)
+        api.signature_parts, api.signature_until = APP_SIGNATURE, float('inf')
+        return api
+
+    def review_detail_html(self):
+        return self.LOGIN_DETAIL.replace('class="review-tab"', 'class="review-tab" data-url="/v/Exact/reviews/1"')
+
+    @staticmethod
+    def review_fragment_html(body_rows: str, next_href: str = '') -> str:
+        pager = f'<a rel="next" href="{next_href}">下一页</a>' if next_href else ''
+        return f'<div class="review-items">{body_rows}</div>{pager}'
+
+    def test_reviews_upgrade_required_falls_back_to_web_fragments_with_session_scope(self):
+        from peach import scraping_access
+
+        api = self.upgrade_all_api()
+        movie = {'id': 'Exact', 'number': 'EXM-001', 'release_date': '2026-01-02'}
+        first_rows = ('<div class="review-item" id="review-item-31">'
+                      '<span class="username">桃井</span><span class="score">4.5</span>'
+                      '<span class="time">2026-12-01</span>'
+                      '<div class="content">值得一看 https://example.test/r31</div></div>')
+        second_rows = ('<div class="review-item" id="review-item-32">'
+                       '<div class="content">第二条评论</div></div>')
+        detail = self.review_detail_html()
+        fragment1 = self.review_fragment_html(first_rows, '/v/Exact/reviews/2')
+        fragment2 = self.review_fragment_html(second_rows)
+        read_paths, session_flags = [], []
+
+        def reader(path):
+            read_paths.append(path)
+            session_flags.append(scraping_access.sends_cookie('javdb'))
+            if path == '/v/Exact?locale=zh':
+                return detail
+            if path == '/v/Exact/reviews/1':
+                return fragment1
+            if path == '/v/Exact/reviews/2':
+                return fragment2
+            raise AssertionError(f'unexpected path: {path}')
+
+        self.assertFalse(scraping_access.sends_cookie('javdb'))
+        with api.page_reader(reader):
+            rows1 = api.reviews('EXM-001', 1, movie=movie)
+            self.assertFalse(scraping_access.sends_cookie('javdb'))
+            self.assertEqual([row['id'] for row in rows1], ['31'])
+            self.assertEqual((rows1[0]['username'], rows1[0]['score'], rows1[0]['created_at']),
+                             ('桃井', 4.5, '2026-12-01'))
+            self.assertIn('https://example.test/r31', rows1[0]['content'])
+            before_cached = list(read_paths)
+            again = api.reviews('EXM-001', 1, movie=movie)
+            self.assertEqual(again, rows1, '网页回退拿到的评论同样按缓存复用')
+            self.assertEqual(read_paths, before_cached, '命中缓存的评论页不再重读网页')
+
+            # 第 2 页沿用片段里的 next 链接翻到对应片段；越过最后一页按正常空列表返回。
+            rows2 = api.reviews('EXM-001', 2, movie=movie)
+            self.assertEqual([row['id'] for row in rows2], ['32'])
+            rows3 = api.reviews('EXM-001', 3, movie=movie)
+            self.assertEqual(rows3, [])
+
+        self.assertTrue(all(session_flags), '评论网页回退读取片段时须处于带会话范围')
+        self.assertFalse(scraping_access.sends_cookie('javdb'))
+        self.assertIn('/v/Exact/reviews/1', read_paths)
+        self.assertIn('/v/Exact/reviews/2', read_paths)
+        self.assertTrue(any('/v1/movies/Exact/reviews' in url for url in self.upgrade_api_urls))
+        self.assertEqual(len([u for u in self.upgrade_api_urls if '/v1/movies/Exact/reviews' in u]), 3,
+                         '评论页 1/2/3 各问接口一次，网页回退本身不重复重试同一页接口')
+
+    def test_reviews_upgrade_required_without_page_reader_keeps_old_error_type(self):
+        from peach.javdb_public import PublicLoginRequired
+
+        api = self.upgrade_all_api()
+        movie = {'id': 'Exact', 'number': 'EXM-001'}
+        with self.assertRaises(PublicLoginRequired) as caught_reviews:
+            api.reviews('EXM-001', 1, movie=movie)
+        self.assertEqual(caught_reviews.exception.code, 'errors.javdbPublic.unavailable')
+        with self.assertRaises(PublicLoginRequired):
+            api.magnets('EXM-001', movie=movie)
+
+    def test_reviews_web_fragment_never_follows_cross_origin_or_foreign_movie_links(self):
+        from peach.javdb_public import PublicSourceUnavailable
+
+        api = self.upgrade_all_api()
+        movie = {'id': 'Exact', 'number': 'EXM-001'}
+        detail = self.review_detail_html()
+        bad_next = self.review_fragment_html('<div class="review-item"><div class="content">x</div></div>',
+                                             'https://evil.invalid/v/Exact/reviews/2')
+        read_paths = []
+
+        def reader(path):
+            read_paths.append(path)
+            return bad_next if path.startswith('/v/Exact/reviews/') else detail
+
+        with api.page_reader(reader), self.assertRaises(PublicSourceUnavailable):
+            api.reviews('EXM-001', 2, movie=movie)
+        self.assertFalse(any('evil' in path for path in read_paths), '恶意外站跳链绝不能交给 reader 去请求')
+
+        other_movie = self.review_fragment_html('<div class="review-item"><div class="content">y</div></div>',
+                                                '/v/OtherMovie/reviews/2')
+        with api.page_reader(lambda path: other_movie if path.startswith('/v/Exact/reviews/') else detail), \
+                self.assertRaises(PublicSourceUnavailable):
+            api.reviews('EXM-001', 2, movie=movie, refresh=True)
+
+    def test_resources_page_fallback_maps_transport_and_pause_errors_cleanly(self):
+        import httpx
+        from peach.javdb_public import PublicLoginRequired, PublicSourcePaused, PublicSourceUnavailable
+        from peach.scraping_access import SourcePaused
+
+        for failure, expected_code in (
+                (httpx.TransportError('curl timeout after retries'), 'errors.javdbPublic.sourcePaused'),
+                (OSError('browser transport request failed'), 'errors.javdbPublic.sourcePaused'),
+                (SourcePaused('errors.scrapingAccess.coolingDown'), 'errors.scrapingAccess.coolingDown')):
+            with self.subTest(failure=type(failure).__name__):
+                api = self.upgrade_all_api()
+                movie = {'id': 'Exact', 'number': 'EXM-001'}
+
+                def failing_reader(_path, failure=failure):
+                    raise failure
+
+                with patch.object(api, 'movie', return_value=movie), \
+                        patch.object(api, 'magnets', side_effect=PublicLoginRequired('errors.javdbPublic.unavailable')), \
+                        api.page_reader(failing_reader):
+                    with self.assertRaises(PublicSourceUnavailable) as caught:
+                        api.resources('EXM-001')
+                self.assertEqual(caught.exception.code, expected_code)
+                if isinstance(failure, SourcePaused):
+                    self.assertIsInstance(caught.exception, PublicSourcePaused)
+                else:
+                    self.assertNotIsInstance(caught.exception, (httpx.HTTPError, OSError))
+
+    def test_login_walled_page_reader_maps_httpx_transport_errors_to_public_unavailable(self):
+        import httpx
+
+        api = self.login_walled_api('UpgradeRequired')
+        with api.page_reader(lambda _path: (_ for _ in ()).throw(httpx.ReadTimeout('slow page'))):
+            with self.assertRaises(PublicSourceUnavailable) as caught:
+                api.search_movies('EXM-001')
+        self.assertNotIsInstance(caught.exception, httpx.HTTPError)
+
     def test_login_wall_page_fallback_reads_pages_with_account_session_scope(self):
         from peach import scraping_access
 
@@ -1191,6 +1337,84 @@ class DetailProjectionTests(unittest.TestCase):
         self.assertEqual(result['message'], 'JavDB 作品资料查询失败，请稍后重试')
         with patch('peach.web_jav_detail.PUBLIC_API.reviews', side_effect=PublicSourceUnavailable('errors.javdbPublic.unavailable')):
             self.assertFalse(q_jav_reviews(self.contract, {'code': 'EXM-001'})['ok'])
+
+    def test_q_jav_reviews_generic_failure_uses_review_specific_message_and_code(self):
+        from peach import interface_text
+        from peach.javdb_public import PublicSourcePaused
+
+        with patch('peach.web_jav_detail.PUBLIC_API.reviews',
+                   side_effect=PublicSourceUnavailable('errors.javdbPublic.unavailable')):
+            result = q_jav_reviews(self.contract, {'code': 'EXM-001'})
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['items'], [])
+        self.assertNotIn('作品资料', result['message'])
+        self.assertIn('评论', result['message'])
+        self.assertEqual(result['message_code'], 'errors.javdbPublic.reviewsUnavailable')
+        self.assertEqual(result['message_params'], {})
+        english = interface_text.text(f"server:{result['message_code']}", result['message_params'], 'en')
+        self.assertIn('reviews', english)
+
+        with patch('peach.web_jav_detail.PUBLIC_API.reviews',
+                   side_effect=PublicSourcePaused('errors.javdbPublic.sourcePaused')):
+            paused = q_jav_reviews(self.contract, {'code': 'EXM-001'})
+        self.assertFalse(paused['ok'])
+        self.assertEqual(paused['message_code'], 'errors.javdbPublic.sourcePaused')
+        self.assertEqual(paused['message'], '作品资料来源暂时不可用，请稍后重试')
+
+    def test_q_jav_reviews_reads_web_fragment_on_upgrade_required_and_maps_login_wall(self):
+        from peach.sources.base import FailureReason, SourceFailure
+        api = PublicAPI(transport=lambda *_args: HttpResponse(
+            200, {}, json.dumps({'success': 0, 'action': 'UpgradeRequired', 'data': None}).encode()),
+            sleeper=lambda _: None)
+        api.signature_parts, api.signature_until = APP_SIGNATURE, float('inf')
+        movie = {'id': 'Exact', 'number': 'EXM-001', 'release_date': '2026-01-02'}
+        detail = PublicProtocolTests.LOGIN_DETAIL.replace(
+            'class="review-tab"', 'class="review-tab" data-url="/v/Exact/reviews/1"')
+        frag = PublicProtocolTests.review_fragment_html(
+            '<div class="review-item" id="review-item-77"><span class="username">明里</span>'
+            '<span class="time">2026-12-03</span><div class="content">推荐 https://example.test/c</div></div>')
+        from contextlib import nullcontext
+
+        pages = {'/v/Exact?locale=zh': detail, '/v/Exact/reviews/1': frag}
+        with patch.object(api, 'movie', return_value=movie), patch('peach.web_jav_detail.PUBLIC_API', api), \
+                patch('socket.socket.connect', side_effect=AssertionError('单元测试禁止真实外联')), \
+                patch('peach.web_jav_detail._jav_pages',
+                      return_value=nullcontext(lambda path: pages[path])):
+            result = q_jav_reviews(self.contract, {'code': 'EXM-001', 'refresh': '1'})
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(len(result['items']), 1)
+        item = result['items'][0]
+        self.assertEqual((item['id'], item['username'], item['created_at']), ('77', '明里', '2026-12-03'))
+        self.assertIn('https://example.test/c', item['content'])
+        self.assertFalse(result['more'])
+
+        def login_wall_reader(path):
+            raise SourceFailure(FailureReason.AUTH_REQUIRED, 'errors.javdb.loginRequired')
+
+        movie2 = {'id': 'FreshId', 'number': 'EXM-002', 'release_date': '2026-01-02'}
+        with patch.object(api, 'movie', return_value=movie2), patch('peach.web_jav_detail.PUBLIC_API', api), \
+                patch('socket.socket.connect', side_effect=AssertionError('单元测试禁止真实外联')), \
+                patch('peach.web_jav_detail._jav_pages', return_value=nullcontext(login_wall_reader)):
+            failed = q_jav_reviews(self.contract, {'code': 'EXM-002', 'refresh': '1'})
+        self.assertFalse(failed['ok'])
+        self.assertNotEqual(failed['message_code'], 'errors.javdbPublic.unavailable')
+        self.assertEqual(failed['message_code'], 'api.feeds.javdbLoginRequired')
+        self.assertIn('来源和凭证', failed['message'])
+        self.assertEqual(failed['message_params'], {})
+
+        # 已有旧快照时刷新失败按 _cached 约定回退旧快照并标 cache_stale，提示也不能说成“作品资料”。
+        def fail_after_detail(path):
+            if path == '/v/Exact?locale=zh':
+                return detail
+            raise SourceFailure(FailureReason.AUTH_REQUIRED, 'errors.javdb.loginRequired')
+
+        with patch.object(api, 'movie', return_value=movie), patch('peach.web_jav_detail.PUBLIC_API', api), \
+                patch('socket.socket.connect', side_effect=AssertionError('单元测试禁止真实外联')), \
+                patch('peach.web_jav_detail._jav_pages', return_value=nullcontext(fail_after_detail)):
+            stale = q_jav_reviews(self.contract, {'code': 'EXM-001', 'refresh': '1'})
+        self.assertTrue(stale.get('cache_stale'), stale)
+        self.assertTrue(stale['items'], '已有旧快照时刷新失败仍展示旧评论并提示缓存时间')
+        self.assertNotIn('作品资料', stale['message'])
 
     def test_invalid_identity_and_image_are_rejected_before_network(self):
         with patch('peach.web_jav_detail.PUBLIC_API.movie') as movie:

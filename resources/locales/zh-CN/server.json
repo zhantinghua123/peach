@@ -1532,6 +1532,7 @@
       "performerAvatarMissing": "出演者头像不存在",
       "previewImageMissing": "预览图不存在",
       "unavailable": "JavDB 作品资料查询失败，请稍后重试",
+      "reviewsUnavailable": "JavDB 评论暂时未能取得，请稍后重试；若多次失败，请在「来源和凭证」检查 JavDB 登录或验证状态",
       "unrecognizedFormat": "作品资料来源格式未识别",
       "identityMismatch": "来源作品身份不匹配",
       "imageUnavailable": "JavDB 图片加载失败"
