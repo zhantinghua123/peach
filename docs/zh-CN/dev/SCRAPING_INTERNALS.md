@@ -113,8 +113,8 @@
 
 - 刮削走匿名接口（[ADR-0144](../adr/0144-javdb-scraping-uses-the-anonymous-api.md)），不带 Cookie，与新作页、发现、待找磁链共用 `javdb_public.PUBLIC_API` 一条队；间隔、失败冷却与每问的请求预算都在那里，快照写进生成目录的 `jav-public`。
 - 接口有多个主机（`API_HOSTS`，[ADR-0148](../adr/0148-javdb-api-host-and-signature-fallback.md)），按序使用。一个主机连不上、回非 200 或回的不是 JSON，只冷却这一个，同一请求交给下一家；全部在冷却才整源停。签名常量从网页前端读不到时改用 App 那一套签名与请求参数，过一段时间再回头读网页前端。
-- 接口冷却或要求登录（`JWTVerificationError`）时，刮削那一问改读 javdb.com 搜索页与详情页（[ADR-0160](../adr/0160-javdb-scraping-falls-back-to-detail-pages.md)），按详情页的主机间隔排队；搜索页另有整个进程共用的更长间隔（[ADR-0166](../adr/0166-javdb-background-reads-are-anonymous.md)）。
-- 后台取页默认匿名；收到明确登录墙时在 `with_account()` 里用已保存的会话向原地址重试一次，账号请求与匿名请求用各自的连接池，计入原任务的网络预算并遵守来源冷却（[ADR-0176](../adr/0176-javdb-attended-login-and-account-fallback.md)）。匿名与账号取页共用 `javdb` 这一份冷却记录。
+- 接口冷却、要求登录（`JWTVerificationError`）或旧 App 协议被拒（`UpgradeRequired`）时，后两者按登录墙冷却搜索与作品资料 6 小时并抛 `PublicLoginRequired`（`PublicSourceUnavailable` 的子类），刮削那一问改读 javdb.com 搜索页与详情页（[ADR-0160](../adr/0160-javdb-scraping-falls-back-to-detail-pages.md)），按详情页的主机间隔排队；搜索页另有整个进程共用的更长间隔（[ADR-0166](../adr/0166-javdb-background-reads-are-anonymous.md)）。
+- 后台取页默认匿名；收到明确登录墙时在 `with_account()` 里用已保存的会话向原地址重试一次，账号请求与匿名请求用各自的连接池，计入原任务的网络预算并遵守来源冷却（[ADR-0176](../adr/0176-javdb-attended-login-and-account-fallback.md)）。公开接口触发 `page_reader` 网页回退时也在 `with_account()` 里带已保存会话；未提供 `page_reader` 的调用抛 `PublicLoginRequired` 交调用方处理。匿名与账号取页共用 `javdb` 这一份冷却记录。
 - 有替代来源时绕过 JavDB：DMM 片单答得上的女优跳过她的 JavDB 有码页，作品资料取到就固定（[ADR-0167](../adr/0167-less-reliance-on-javdb.md)）。
 
 ### 撞上 403 或验证页之后

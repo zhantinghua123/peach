@@ -205,7 +205,7 @@ class PublicHostFailed(PublicSourceUnavailable):
 
 
 class PublicLoginRequired(PublicSourceUnavailable):
-    """接口要求登录（`JWTVerificationError`）。2026-11-10 起搜索与作品资料匿名都回它，评论与磁链仍答。"""
+    """接口拒登（`JWTVerificationError`）或旧 App 协议停用（`UpgradeRequired`），按 `PublicSourceUnavailable` 处理。"""
 
 
 class PublicBudgetExceeded(PublicSourceUnavailable):
@@ -322,7 +322,7 @@ class PublicAPI:
             self.page_context.reset(token)
 
     def _login_walled(self, ask, path, parse):
-        """搜索与作品资料：接口答就用接口；要求登录时改读带已保存会话的网页，评论与磁链不经这里。
+        """搜索与作品资料：接口答就用接口；要求登录或旧协议被拒时改读带已保存会话的网页，评论与磁链不经这里。
 
         网页那一站在冷却或本趟预算用完时（`SourcePaused`）交 `PublicSourcePaused`，沿用旧快照、不往外冒。
         """
@@ -456,8 +456,8 @@ class PublicAPI:
             if attempted:
                 raise PublicSourceUnavailable("errors.javdbPublic.sourcePaused")
             raise PublicSourcePaused("errors.javdbPublic.sourcePaused")
-        if isinstance(payload, dict) and payload.get("action") == "JWTVerificationError":
-            # 只停搜索与作品资料：评论与磁链端点匿名仍答，不能跟着整源冷却。
+        if isinstance(payload, dict) and payload.get("action") in ("JWTVerificationError", "UpgradeRequired"):
+            # 拒登与旧 App 协议停用都走登录墙回退；只停搜索与作品资料，不跟着整源冷却评论与磁链。
             self.login_until = self.clock() + LOGIN_SECONDS
             raise PublicLoginRequired(_UNAVAILABLE)
         if not isinstance(payload, dict) or payload.get("success") != 1:

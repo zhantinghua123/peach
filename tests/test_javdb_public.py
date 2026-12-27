@@ -420,8 +420,8 @@ class PublicProtocolTests(unittest.TestCase):
         '<a class="tile-item" href="https://example.invalid/other.jpg"></a></div>'
         '<a class="review-tab" href="javascript:;"><span>短評(3)</span></a>')
 
-    def login_walled_api(self):
-        """搜索与作品资料要求登录、评论与磁链照常答的接口；网页由 `self.pages` 按路径给。"""
+    def login_walled_api(self, action='JWTVerificationError'):
+        """搜索与作品资料返回指定拒登 action、评论与磁链照常答的接口；网页由 `self.pages` 按路径给。"""
         self.requests, self.page_paths = [], []
         self.pages = lambda path: (self.page_paths.append(path)
                                    or (self.LOGIN_SEARCH if path.startswith('/search') else self.LOGIN_DETAIL))
@@ -433,7 +433,7 @@ class PublicProtocolTests(unittest.TestCase):
             elif '/magnets' in request.url:
                 payload = {'success': 1, 'data': {'magnets': []}}
             else:
-                payload = {'success': 0, 'action': 'JWTVerificationError', 'message': '請登錄帳號', 'data': None}
+                payload = {'success': 0, 'action': action, 'message': '請登錄帳號', 'data': None}
             return HttpResponse(200, {}, json.dumps(payload).encode())
 
         api = PublicAPI(transport, sleeper=lambda _: None)
@@ -471,6 +471,72 @@ class PublicProtocolTests(unittest.TestCase):
         self.assertEqual(api.paused_until, 0.0, '评论与磁链端点不跟着冷却')
         with api.page_reader(self.pages):
             self.assertEqual(api.movie('EXM-001')['id'], 'Exact')
+
+    def test_upgrade_required_cools_search_and_movie_for_six_hours_and_raises_login_required(self):
+        from peach.javdb_public import LOGIN_SECONDS, PublicLoginRequired
+
+        now = [1000.0]
+
+        def transport(request, *_):
+            return HttpResponse(200, {}, json.dumps(
+                {'success': 0, 'action': 'UpgradeRequired', 'message': '請升級 APP', 'data': None}).encode())
+
+        api = PublicAPI(transport, clock=lambda: now[0], sleeper=lambda _: None)
+        api.signature_parts, api.signature_until = APP_SIGNATURE, float('inf')
+        for path in ('/v2/search', '/v4/movies/Exact'):
+            api.login_until = 0.0
+            with self.assertRaises(PublicLoginRequired) as caught:
+                api._json(path, {'q': 'EXM-001'} if path == '/v2/search' else None)
+            self.assertIsInstance(caught.exception, PublicSourceUnavailable)
+            self.assertEqual(api.login_until, now[0] + LOGIN_SECONDS)
+            self.assertEqual(api.paused_until, 0.0, '协议升级按登录墙冷却，不写 60 秒整源暂停')
+
+    def test_upgrade_required_search_and_detail_fall_back_to_pages_and_skip_cooling_api(self):
+        from peach.javdb_public import LOGIN_SECONDS, PublicLoginRequired
+
+        without_pages = self.login_walled_api('UpgradeRequired')
+        with self.assertRaises(PublicLoginRequired):
+            without_pages.search_movies('EXM-001')
+        self.assertEqual(without_pages.paused_until, 0.0)
+
+        api = self.login_walled_api('UpgradeRequired')
+        before = time.monotonic()
+        with api.page_reader(self.pages):
+            movie = api.movie('EXM-001')
+        self.assertEqual(self.page_paths, ['/search?q=EXM-001&f=all', '/v/Exact?locale=zh'])
+        self.assertEqual((movie['id'], movie['number'], movie['origin_title']), ('Exact', 'EXM-001', 'サンプル作品'))
+        self.assertGreaterEqual(api.login_until, before + LOGIN_SECONDS)
+        self.assertEqual(api.paused_until, 0.0)
+
+        asked = sum('/v2/search' in url or '/v4/movies/' in url for url in self.requests)
+        with api.page_reader(self.pages):
+            api.movie('EXM-001', refresh=True)
+        after = sum('/v2/search' in url or '/v4/movies/' in url for url in self.requests)
+        self.assertEqual(after, asked, '冷却期内不再重试已拒登的接口')
+
+    def test_upgrade_required_magnets_response_falls_back_to_work_page_resources(self):
+        magnet = ('<div id="magnets-content"><div class="item"><a href="magnet:?xt=urn:btih:'
+                  + 'a' * 40 + '"><span class="name">EXM-001 HD</span></a><span class="meta">4 GB, 2 個文件</span>'
+                  '<span class="tag">高清</span><span class="time">2026-01-02</span></div></div>')
+        detail = self.LOGIN_DETAIL.replace('短評(3)', '短評(0)') + magnet
+        movie_row = {'id': 'Exact', 'number': 'EXM-001', 'origin_title': 'サンプル作品'}
+
+        def transport(request, *_):
+            if '/magnets' in request.url:
+                payload = {'success': 0, 'action': 'UpgradeRequired', 'message': '請升級 APP', 'data': None}
+            elif '/v2/search' in request.url:
+                payload = {'success': 1, 'data': {'movies': [dict(movie_row)]}}
+            else:
+                payload = {'success': 1, 'data': {'movie': dict(movie_row)}}
+            return HttpResponse(200, {}, json.dumps(payload).encode())
+
+        api = PublicAPI(transport, sleeper=lambda _: None)
+        api.signature_parts, api.signature_until = APP_SIGNATURE, float('inf')
+        with api.page_reader(lambda _path: detail):
+            result = api.resources('EXM-001')
+        self.assertFalse(result['magnet_failed'])
+        self.assertEqual([item['info_hash'] for item in result['items']], ['a' * 40])
+        self.assertEqual(result['warnings'], [])
 
     def test_login_wall_page_fallback_reads_pages_with_account_session_scope(self):
         from peach import scraping_access
