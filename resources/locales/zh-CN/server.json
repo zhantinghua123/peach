@@ -2691,6 +2691,7 @@
     "followSecrets": {
       "missingFields": "{{provider}} 凭据缺少字段：{{fields}}",
       "invalidProvider": "provider 名称非法",
+      "readFailed": "{{provider}} 凭据文件读取失败，请检查文件权限或磁盘状态",
       "unreadable": "{{provider}} 凭据文件无法解析",
       "notObject": "{{provider}} 凭据文件必须是 JSON 对象"
     },

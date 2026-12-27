@@ -85,8 +85,12 @@ class CredentialStore:
 
     def _read(self, path: Path, provider: str) -> dict[str, str]:
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raw = path.read_bytes()
+        except OSError as exc:
+            raise CredentialError("errors.followSecrets.readFailed", {"provider": provider}) from exc
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeError, json.JSONDecodeError) as exc:
             raise CredentialError("errors.followSecrets.unreadable", {"provider": provider}) from exc
         if not isinstance(payload, dict):
             raise CredentialError("errors.followSecrets.notObject", {"provider": provider})

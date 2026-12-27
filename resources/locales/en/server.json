@@ -2691,6 +2691,7 @@
     "followSecrets": {
       "missingFields": "{{provider}} credentials are missing fields: {{fields}}",
       "invalidProvider": "Invalid provider name",
+      "readFailed": "Couldn't read the {{provider}} credentials file; check its permissions or disk status",
       "unreadable": "Couldn't parse the {{provider}} credentials file",
       "notObject": "The {{provider}} credentials file must be a JSON object"
     },
