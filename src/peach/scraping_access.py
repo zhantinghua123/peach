@@ -19,12 +19,13 @@ from datetime import datetime, timezone
 from urllib.parse import urlsplit, urljoin
 
 import httpx
+from curl_cffi import CurlOpt, requests as curl_requests
 
 from .coded_text import Said, coded
 from .content_words import AGE_GATE_BUTTON, ONEPONDO_NAME
 from .follow_secrets import CredentialStore
 from . import browser_transport, peach_proxy
-from .http import HttpRequest, HttpxTransport
+from .http import CurlCffiTransport, HttpRequest, HttpxTransport
 from .scripting import HostLimiter, USER_AGENT, host_under, hostname_of
 from .fsutil import atomic_write_text
 from .metadata import RelayableError
@@ -149,6 +150,8 @@ class SourceRefused(SourcePaused):
 #: 用户打开的页面和已确认登录墙的后台请求共用账号凭据。
 _WITH_ACCOUNT: ContextVar[bool] = ContextVar("peach_scraping_with_account", default=False)
 JAVDB_WEB_HOSTS = frozenset({"javdb.com", "www.javdb.com"})
+#: JavDB 网页用 curl_cffi 读取时的 Chrome 指纹目标，取值登记在 curl_cffi 的 `BrowserType`。
+JAVDB_IMPERSONATE = "chrome151"
 _JAVDB_ACCOUNT_LIMITER = HostLimiter({"javdb.com": 12.0})
 
 
@@ -551,6 +554,17 @@ def client_for(root: Path, source: str, *, session: bool = False, **kwargs) -> h
     return httpx.Client(**options)
 
 
+def curl_client_for(root: Path, source: str, *, session: bool = False,
+                    impersonate: str = JAVDB_IMPERSONATE) -> curl_requests.Session:
+    """模拟浏览器指纹的 curl_cffi 会话：网络出口与 Cookie 范围同 `client_for`，代理按 libcurl 参数传。"""
+    values = values_for(root, source)
+    network = ({"trust_env": False, "curl_options": {CurlOpt.NOPROXY: "*"}}
+               if values.get("network") == "direct" else peach_proxy.curl_options(root))
+    cookies = cookie_jar(values, source) if session else None
+    return curl_requests.Session(impersonate=impersonate, cookies=cookies,
+                                 headers={"User-Agent": USER_AGENT}, **network)
+
+
 def _javdb_web_url(url: str) -> bool:
     parts = urlsplit(url)
     return parts.scheme == "https" and parts.netloc.lower() in JAVDB_WEB_HOSTS
@@ -587,7 +601,7 @@ class SourceTransport:
         self.javdb_account_fallback = javdb_account_fallback
         self._javdb_cookie_key: bytes | None = None
         self._javdb_cookie_rejected = False
-        self.transports: dict[str | None, HttpxTransport] = {}
+        self.transports: dict[str | None, HttpxTransport | CurlCffiTransport] = {}
         self.max_requests, self.max_bytes = max_requests, max_bytes
         from .processing_control import deadline_after
         self.deadline = deadline_after(max_seconds) if max_seconds else 0
@@ -613,7 +627,7 @@ class SourceTransport:
         key = hashlib.sha256(cookie.encode()).digest()
         if key != self._javdb_cookie_key:
             previous = self.transports.pop("javdb:account", None)
-            if isinstance(previous, HttpxTransport):
+            if isinstance(previous, (HttpxTransport, CurlCffiTransport)):
                 previous.close()
             self._javdb_cookie_key = key
             self._javdb_cookie_rejected = False
@@ -819,7 +833,7 @@ class SourceTransport:
             return None
         fix_to_browser(self.root, source)
         replaced = self.transports.get(source)
-        if isinstance(replaced, HttpxTransport):
+        if isinstance(replaced, (HttpxTransport, CurlCffiTransport)):
             replaced.close()
         self.transports[source] = browser
         LOGGER.warning("%s blocked the HTTP client; browser verification got a normal page, so this source now always uses the local browser", source)
@@ -839,19 +853,26 @@ class SourceTransport:
                                         headless=lambda: browser_headless(root))
 
     def _transport_for(self, source: str | None):
-        """这个来源的请求走哪条路：该走浏览器（`wants_browser`）且本机有浏览器就走浏览器页面，否则 httpx。"""
+        """这个来源的请求走哪条路：该走浏览器的走本机浏览器页面；javdb 走 Chrome 指纹 curl_cffi；其余 httpx。"""
         if self.allow_browser and source and wants_browser(self.root, source):
             browser = self._browser_for(source)
             if browser is not None:
                 return browser
+        # 登录检查与自动账号重试需要在发出下一跳前核对主机。
+        check_redirect = self.redirect_hosts is not None or (
+            source == "javdb" and self.javdb_account_fallback and sends_cookie(source))
+        if source == "javdb":
+            # 普通 httpx 的 TLS 指纹会被站前 Cloudflare 拦成 403；模拟 Chrome 指纹的会话按
+            # `with_account()` 决定是否装 Cookie，与 httpx 时期同一份匿名/账号范围。
+            curl_session = curl_client_for(self.root, source, session=sends_cookie(source))
+            return CurlCffiTransport(impersonate=JAVDB_IMPERSONATE, session=curl_session,
+                                     owns_session=True, follow_redirects=not check_redirect,
+                                     httpx_errors=True)
         if source:
             client = client_for(self.root, source, session=sends_cookie(source), follow_redirects=False)
         else:
             client = httpx.Client(**peach_proxy.client_options(self.root), follow_redirects=False,
                                   headers={"User-Agent": USER_AGENT})
-        # 登录检查与自动账号重试需要在发出下一跳前核对主机。
-        check_redirect = self.redirect_hosts is not None or (
-            source == "javdb" and self.javdb_account_fallback and sends_cookie(source))
         return HttpxTransport(client, owns_client=True, follow_redirects=not check_redirect)
 
     def renew(self):
@@ -860,6 +881,6 @@ class SourceTransport:
     def close(self):
         # 浏览器是整个进程共用的，空闲后自己关；这里只关自己开的连接池。
         for transport in self.transports.values():
-            if isinstance(transport, HttpxTransport):
+            if isinstance(transport, (HttpxTransport, CurlCffiTransport)):
                 transport.close()
         self.transports.clear()

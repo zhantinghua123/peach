@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from typing import Mapping, Protocol
 
 import httpx
-from curl_cffi import requests as curl_requests
+from curl_cffi import CurlECode, requests as curl_requests
 from curl_cffi.requests.exceptions import CurlError
 from . import peach_proxy
 from .task_control import controlled, checkpoint
@@ -297,19 +297,40 @@ def _bounded_body(chunks, max_bytes: int) -> bytes:
     return b"".join(kept)
 
 
+def _curl_transport_error(error: CurlError) -> httpx.TransportError:
+    """把 libcurl 的连接、TLS 握手（含错误码 35）与超时失败翻成 httpx 传输异常。
+
+    上层按 `httpx.TransportError` 做的网络重试因此覆盖 curl_cffi 的同类失败；
+    HTTP 状态码不经过这里，403/429 仍交回来源自己的冷却逻辑。
+    """
+    code = getattr(error, "code", None)
+    if code == CurlECode.OPERATION_TIMEDOUT:
+        return httpx.ReadTimeout(str(error))
+    if code in (CurlECode.SSL_CONNECT_ERROR, CurlECode.COULDNT_CONNECT, CurlECode.COULDNT_RESOLVE_HOST):
+        return httpx.ConnectError(str(error))
+    return httpx.TransportError(str(error))
+
+
 class CurlCffiTransport:
     """保持浏览器 TLS/HTTP2 指纹的有界同步 transport。
 
-    只给明确需要浏览器传输特征的公开接口使用；它不求解验证码，也不重试。
+    只给明确需要浏览器传输特征的公开接口使用；它不求解验证码，也不自己重试。
+    `follow_redirects=False` 把 30x 留给调用方处理；`httpx_errors=True` 把 libcurl
+    网络与超时失败抛成 `httpx.TransportError`，由调用方现有的 GET 重试接管。
     """
 
     def __init__(self, *, impersonate: str,
-                 session: curl_requests.Session | None = None):
+                 session: curl_requests.Session | None = None,
+                 follow_redirects: bool = True,
+                 owns_session: bool | None = None,
+                 httpx_errors: bool = False):
         self._session = session
         self._impersonate = impersonate
         self._session_lock = threading.Lock()
         self._closed = False
-        self._owns_session = session is None
+        self._owns_session = session is None if owns_session is None else owns_session
+        self._follow_redirects = follow_redirects
+        self._httpx_errors = httpx_errors
 
     @property
     def session(self):
@@ -341,7 +362,7 @@ class CurlCffiTransport:
                 headers=dict(request.headers),
                 content=request.body,
                 timeout=timeout,
-                allow_redirects=True,
+                allow_redirects=self._follow_redirects,
             ) as response:
                 for chunk in response.iter_content():
                     checkpoint()
@@ -362,6 +383,8 @@ class CurlCffiTransport:
                     str(getattr(response, "url", "") or request.url),
                 )
         except CurlError as exc:
+            if self._httpx_errors:
+                raise _curl_transport_error(exc) from exc
             raise OSError("browser transport request failed") from exc
 
     def close(self) -> None:

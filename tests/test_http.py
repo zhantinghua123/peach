@@ -390,6 +390,43 @@ class HttpTransportTests(unittest.TestCase):
         transport.close()
         self.assertFalse(session.closed)
 
+    def test_browser_transport_passes_manual_redirect_and_owned_session_options(self):
+        session = _CurlSession()
+        transport = CurlCffiTransport(impersonate="chrome", session=session,
+                                      follow_redirects=False, owns_session=True)
+        transport(HttpRequest("GET", "https://javdb.com/v/test", {}), timeout=3, max_bytes=64)
+        self.assertFalse(session.calls[0][2]["allow_redirects"])
+        transport.close()
+        self.assertTrue(session.closed)
+
+    def test_browser_transport_maps_curl_network_errors_to_httpx_transport_errors(self):
+        from curl_cffi.requests.exceptions import CurlError
+
+        class FailingSession(_CurlSession):
+            def __init__(self, error):
+                super().__init__()
+                self.error = error
+
+            def stream(self, method, url, **kwargs):
+                raise self.error
+
+        for code, expected in ((35, httpx.ConnectError), (7, httpx.ConnectError),
+                               (28, httpx.TimeoutException), (56, httpx.TransportError)):
+            with self.subTest(code=code):
+                transport = CurlCffiTransport(
+                    impersonate="chrome",
+                    session=FailingSession(CurlError("curl failed", code=code)),
+                    httpx_errors=True)
+                with self.assertRaises(expected) as caught:
+                    transport(HttpRequest("GET", "https://javdb.com/search", {}), timeout=3, max_bytes=64)
+                self.assertIsInstance(caught.exception, httpx.TransportError)
+
+        legacy = CurlCffiTransport(
+            impersonate="chrome",
+            session=FailingSession(CurlError("curl failed", code=35)))
+        with self.assertRaises(OSError):
+            legacy(HttpRequest("GET", "https://example.test", {}), timeout=3, max_bytes=64)
+
 
 if __name__ == "__main__":
     unittest.main()

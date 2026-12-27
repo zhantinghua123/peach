@@ -1,4 +1,4 @@
-<!-- translated-from: docs/zh-CN/dev/SCRAPING_INTERNALS.md sha256:4519feef079e -->
+<!-- translated-from: docs/zh-CN/dev/SCRAPING_INTERNALS.md sha256:3f37daadd322 -->
 
 # How the source chain works
 
@@ -129,7 +129,7 @@ Callers can replace the whole chain for a type: `process_library(route_overrides
 
 ### Quotas and bot detection are handled separately
 
-A javdb 403 means "this exit is sending too fast": it's a quota metered by exit IP, not fingerprinting. So Peach doesn't give it a curl_cffi fingerprint; switching exits just starts the quota over on a different route, which is allowed. Cloudflare and challenge walls decide "are you a bot", and getting past them would mean posing as a different kind of client, so that is always abandoned in favor of the local browser only ([ADR-0065](../adr/0065-cloudflare-sources-load-in-the-local-browser.md)). The quota itself is still respected: source minimums must not be lowered, a 403 ends work on the whole source, and Peach doesn't keep hammering it by rotating nodes during a ban.
+JavDB pages sit behind Cloudflare, which blocks the TLS fingerprint of plain HTTP clients, so `SourceTransport` reads `javdb` through a Chrome-fingerprinted `curl_cffi` session (`JAVDB_IMPERSONATE`), and the Cookie is still attached only inside `with_account()`. A javdb 403 still means "this exit is sending too fast": it's a quota metered by exit IP, and switching exits just starts the quota over on a different route. For other sources, Cloudflare and challenge walls decide "are you a bot", so posing as another kind of client is always abandoned in favor of the local browser only ([ADR-0065](../adr/0065-cloudflare-sources-load-in-the-local-browser.md)). The quota itself is still respected: source minimums must not be lowered, a 403 ends work on the whole source, and Peach doesn't keep hammering it by rotating nodes during a ban.
 
 - When maintainer scripts go online through `via_proxy` of `page_cache.Site`, HTTPX reads only environment proxies and isn't guaranteed to read the system proxy or PAC. Verify application routing and the actual exit separately.
 - For javdb rate limits and stop-on-wall rules in maintainer catalog harvests, see [Maintainer harvest scripts](../maintain/HARVESTS.md).
