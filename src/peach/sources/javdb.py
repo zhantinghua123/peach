@@ -372,13 +372,96 @@ def parse_comment_links(page: Page) -> list[dict]:
     return merge_resources(found)
 
 
-def page_resources(code: str, movie: dict, read, *, review_pages: int) -> dict:
-    """接口要求登录时从已核对的作品页读取磁链和有界评论。"""
+def _work_page_for_fallback(code: str, movie: dict, read) -> tuple[str, Page, dict]:
+    """网页回退先读详情页并核对番号：`page_resources` 与评论回退共用同一份身份核对。"""
     source_url = JAVDB.base_url + '/v/' + movie['id']
     page = Page(source_url, read('/v/' + movie['id'] + '?locale=zh').encode('utf-8'))
     current = page_movie(page.text, movie['id'])
     if not same_release_code(current['number'], code):
         raise SourceFailure(FailureReason.PARSE_ERROR, 'errors.javdbPublic.identityMismatch')
+    return source_url, page, current
+
+
+def review_tab_url(detail_text: str) -> str:
+    """作品页 `.review-tab` 上的评论片段入口地址；没有入口时返回空串。"""
+    entry = BeautifulSoup(detail_text, 'html.parser').select_one('.review-tab[data-url]')
+    return str(entry.get('data-url') or '') if entry else ''
+
+
+def review_fragment_pages(source_url: str, movie_id: str, initial_url: str, read, *, limit: int):
+    """按顺序产出作品页之后的评论片段页 `(Page, 是否还有下一页)`，`limit` 为最多片段页数。
+
+    跳链只认与作品页同源、路径以 `/v/<movie_id>/reviews/` 开头且不重复的地址，片段须带 `.review-items`
+    容器；不符时抛 `SourceFailure`，由调用方决定保留已读部分还是整次报错。`initial_url` 为空时不产出。
+    """
+    next_url = initial_url
+    seen = set()
+    for _ in range(limit):
+        if not next_url:
+            return
+        url = urllib.parse.urljoin(source_url, next_url)
+        parts = urllib.parse.urlsplit(url)
+        if (parts.scheme != 'https' or parts.netloc != urllib.parse.urlsplit(source_url).netloc
+                or not parts.path.startswith('/v/' + movie_id + '/reviews/') or url in seen):
+            raise SourceFailure(FailureReason.PARSE_ERROR, 'errors.javdbPublic.unrecognizedFormat')
+        seen.add(url)
+        comments = Page(url, read(parts.path + ('?' + parts.query if parts.query else '')).encode('utf-8'))
+        fragment = BeautifulSoup(comments.text, 'html.parser')
+        if fragment.select_one('.review-items') is None:
+            raise SourceFailure(FailureReason.PARSE_ERROR, 'errors.javdbPublic.unrecognizedFormat')
+        following = fragment.select_one('a[rel="next"], .pagination-next:not([disabled])')
+        following_url = str(following.get('href') or '') if following else ''
+        yield comments, bool(following_url)
+        next_url = following_url
+
+
+def parse_review_items(page: Page) -> list[dict]:
+    """把评论片段里的 `.review-item` 投影成接口评论同名字段（`id/username/content/score/created_at`）。"""
+    found = []
+    for index, row in enumerate(BeautifulSoup(page.text, 'html.parser').select('.review-item'), 1):
+        content = row.select_one('.content')
+        if content is None:
+            continue
+        raw_id = str(row.get('id') or '')
+        author = row.select_one('.username, .user-name, a[href^="/users/"]')
+        score_node = row.select_one('[data-score], .score')
+        score = None
+        if score_node is not None:
+            match = re.search(r'\d+(?:\.\d+)?',
+                              str(score_node.get('data-score') or score_node.get_text(' ', strip=True)))
+            score = float(match.group()) if match else None
+        time_node = row.select_one('.time')
+        created = str(time_node.get('datetime') or time_node.get_text(' ', strip=True)) if time_node else ''
+        found.append({'id': raw_id.removeprefix('review-item-') or str(index),
+                      'username': clean(author.get_text(' ', strip=True)) if author else '',
+                      'content': content.get_text(' ', strip=True),
+                      'score': score, 'created_at': clean(created)})
+    return found
+
+
+def page_review_rows(code: str, movie: dict, page_number: int, read) -> list[dict]:
+    """评论接口拒登时从作品页评论片段读取指定页评论；`page_number` 由调用方限制在合法页码范围。
+
+    作品页标明 0 条评论时按正常空列表返回；页数超出片段末页也返回空列表。片段读取与跳链校验复用
+    `review_fragment_pages`（与 `page_resources` 同一份逻辑），错误统一以 `SourceFailure` 交出。
+    """
+    from ..javdb_public import PAGE_SIZE
+    source_url, page, current = _work_page_for_fallback(code, movie, read)
+    if not current.get('comments_count'):
+        return []
+    initial_url = review_tab_url(page.text)
+    if not initial_url:
+        raise SourceFailure(FailureReason.PARSE_ERROR, 'errors.javdbPublic.unrecognizedFormat')
+    for index, (fragment, _has_next) in enumerate(
+            review_fragment_pages(source_url, movie['id'], initial_url, read, limit=page_number), 1):
+        if index == page_number:
+            return parse_review_items(fragment)[:PAGE_SIZE]
+    return []
+
+
+def page_resources(code: str, movie: dict, read, *, review_pages: int) -> dict:
+    """接口要求登录时从已核对的作品页读取磁链和有界评论。"""
+    source_url, page, current = _work_page_for_fallback(code, movie, read)
     warnings, items = [], []
     magnet_failed = comments_failed = False
     try:
@@ -386,34 +469,19 @@ def page_resources(code: str, movie: dict, read, *, review_pages: int) -> dict:
     except SourceFailure as error:
         magnet_failed = True
         warnings.append(Said('labels.javdbPublic.magnetsUnfetched', error=nested_message(error)))
-    body = BeautifulSoup(page.text, 'html.parser')
     items.extend(parse_comment_links(page))
-    entry = body.select_one('.review-tab[data-url]')
-    next_url = str(entry.get('data-url') or '') if entry else ''
-    seen = set()
+    next_url = review_tab_url(page.text)
     if current.get('comments_count'):
         try:
             if not next_url:
                 raise SourceFailure(FailureReason.PARSE_ERROR, 'errors.javdbPublic.unrecognizedFormat')
-            for _ in range(review_pages):
-                if not next_url:
-                    break
-                url = urllib.parse.urljoin(source_url, next_url)
-                parts = urllib.parse.urlsplit(url)
-                if (parts.scheme != 'https' or parts.netloc != urllib.parse.urlsplit(source_url).netloc
-                        or not parts.path.startswith('/v/' + movie['id'] + '/reviews/') or url in seen):
-                    raise SourceFailure(FailureReason.PARSE_ERROR, 'errors.javdbPublic.unrecognizedFormat')
-                seen.add(url)
-                comments = Page(url, read(parts.path + ('?' + parts.query if parts.query else '')).encode('utf-8'))
-                body = BeautifulSoup(comments.text, 'html.parser')
-                if body.select_one('.review-items') is None:
-                    raise SourceFailure(FailureReason.PARSE_ERROR, 'errors.javdbPublic.unrecognizedFormat')
-                items.extend(parse_comment_links(comments))
-                following = body.select_one('a[rel="next"], .pagination-next:not([disabled])')
-                next_url = str(following.get('href') or '') if following else ''
-            else:
-                if next_url:
-                    warnings.append(Said('labels.javdbPublic.reviewPagesQueried', pages=review_pages))
+            pages_done, has_next = 0, False
+            for fragment, has_next in review_fragment_pages(source_url, movie['id'], next_url, read,
+                                                            limit=review_pages):
+                items.extend(parse_comment_links(fragment))
+                pages_done += 1
+            if pages_done == review_pages and has_next:
+                warnings.append(Said('labels.javdbPublic.reviewPagesQueried', pages=review_pages))
         except SourceFailure as error:
             comments_failed = True
             warnings.append(Said('labels.javdbPublic.commentsUnfetched', error=nested_message(error)))

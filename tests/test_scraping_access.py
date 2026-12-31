@@ -1,10 +1,12 @@
 """独立安装的来源配置、凭据边界与实际传输行为。"""
+import contextlib
 import json
 import io
 from pathlib import Path
 import tempfile
 import threading
 import time
+import urllib.request
 from dataclasses import replace
 from types import SimpleNamespace
 import unittest
@@ -19,6 +21,69 @@ from peach.scraping_access import (SourceTransport, client_for, cookie_jar, desc
                                    save, source_for, values_for)
 from peach.web_scraping import q_scraping, w_scraping_check
 from peach import peach_proxy
+
+
+class _FakeCurlStream:
+    def __init__(self, status, headers, body, url):
+        self.status_code = status
+        self.headers = headers
+        self._body = body
+        self.url = url
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+    def iter_content(self):
+        yield self._body
+
+
+class _FakeCurlSession:
+    """不发网络请求的 curl_cffi 会话替身：cookie jar 与 impersonate 用真对象，stream 交给 handler。"""
+
+    def __init__(self, impersonate, cookies, handler):
+        from curl_cffi.requests.cookies import Cookies
+        self.impersonate = impersonate
+        self.cookies = Cookies(cookies)
+        self._handler = handler
+        self.closed = False
+        self.calls = []
+        self.redirect_options = []
+
+    def stream(self, method, url, **kwargs):
+        headers = dict(kwargs.get("headers") or {})
+        cookie_req = urllib.request.Request(url, headers=headers, method=method)
+        self.cookies.jar.add_cookie_header(cookie_req)
+        cookie_header = cookie_req.get_header("Cookie")
+        if cookie_header:
+            headers["Cookie"] = cookie_header
+        outbound = httpx.Request(method, url, headers=headers)
+        self.calls.append(outbound)
+        self.redirect_options.append(kwargs.get("allow_redirects"))
+        outcome = self._handler(outbound)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return _FakeCurlStream(outcome.status_code, dict(outcome.headers), outcome.content, url)
+
+    def close(self):
+        self.closed = True
+
+
+@contextlib.contextmanager
+def _patched_curl_sessions(handler, created=None):
+    """把 `curl_client_for` 的会话换成内存 `stream`，返回记录已建会话的列表。"""
+    sessions = created if created is not None else []
+
+    def factory(root, source, *, session=False, impersonate="chrome151"):
+        cookies = cookie_jar(values_for(root, source), source) if session else None
+        fake = _FakeCurlSession(impersonate, cookies, handler)
+        sessions.append(fake)
+        return fake
+
+    with patch("peach.scraping_access.curl_client_for", side_effect=factory, create=True):
+        yield sessions
 
 
 class ScrapingAccessTests(unittest.TestCase):
@@ -147,7 +212,12 @@ class ScrapingAccessTests(unittest.TestCase):
 
         transport = SourceTransport(self.root)
         self.addCleanup(transport.close)
-        with patch("peach.scraping_access.client_for", side_effect=client):
+        def curl_respond(outbound):
+            seen.append(outbound)
+            return httpx.Response(200, content=b"cover")
+
+        with patch("peach.scraping_access.client_for", side_effect=client), \
+                _patched_curl_sessions(curl_respond):
             self.assertEqual(_fetch(transport, "https://www.javbus.com/imgs/cover/test.jpg",
                 referer="https://www.javbus.com/ABW-123", limit=1024, ranged=True), b"cover")
             transport(HttpRequest("GET", "https://www.javbus.com/ABW-123",
@@ -278,10 +348,7 @@ class ScrapingAccessTests(unittest.TestCase):
                 return httpx.Response(302, headers={"location": "https://other.invalid/users/profile"})
             return httpx.Response(200, text='<a href="/logout">Sign out</a>')
 
-        def mock_client(root, source, **options):
-            return client_for(root, source, transport=httpx.MockTransport(respond), **options)
-
-        with patch("peach.scraping_access.client_for", side_effect=mock_client):
+        with _patched_curl_sessions(respond):
             report = w_scraping_check(contract, request)
         self.assertEqual(visited, [("https://javdb.com/users/profile", "session=fixture-private")])
         self.assertFalse(report["session_verified"])
@@ -316,10 +383,7 @@ class ScrapingAccessTests(unittest.TestCase):
             visited.append((outbound.url.path, cookie, outbound.headers.get("if-none-match")))
             return httpx.Response(200, text=wall if outbound.url.path == "/v/restricted" and not cookie else "content")
 
-        def mock_client(root, source, **options):
-            return client_for(root, source, transport=httpx.MockTransport(respond), **options)
-
-        with patch("peach.scraping_access.client_for", side_effect=mock_client), \
+        with _patched_curl_sessions(respond), \
                 patch("peach.scraping_access._JAVDB_ACCOUNT_LIMITER") as limiter:
             transport = SourceTransport(self.root, javdb_account_fallback=True)
             try:
@@ -340,11 +404,10 @@ class ScrapingAccessTests(unittest.TestCase):
         wall = '<form class="auth-view"><input type="password"></form>'
         request = HttpRequest("GET", "https://javdb.com/v/restricted", {})
 
-        def mock_client(root, source, **options):
-            return client_for(root, source, transport=httpx.MockTransport(
-                lambda request: httpx.Response(200, text=wall)), **options)
+        def respond(_outbound):
+            return httpx.Response(200, text=wall)
 
-        with patch("peach.scraping_access.client_for", side_effect=mock_client), \
+        with _patched_curl_sessions(respond), \
                 patch("peach.scraping_access._JAVDB_ACCOUNT_LIMITER") as limiter:
             transport = SourceTransport(self.root, javdb_account_fallback=True)
             try:
@@ -769,7 +832,8 @@ class ScrapingAccessTests(unittest.TestCase):
         with scraping_access.with_account():
             self.assertTrue(scraping_access.sends_cookie("javdb"))
         self.assertFalse(scraping_access.sends_cookie("javdb"))
-        with patch.object(scraping_access, "client_for", wraps=scraping_access.client_for) as made:
+        with patch.object(scraping_access, "curl_client_for", wraps=scraping_access.curl_client_for,
+                          create=True) as made:
             SourceTransport(self.root)._transport_for("javdb").close()
             with scraping_access.with_account():
                 SourceTransport(self.root)._transport_for("javdb").close()
@@ -780,6 +844,209 @@ class ScrapingAccessTests(unittest.TestCase):
         with self.assertRaises(scraping_access.SourcePaused) as caught:
             transport(HttpRequest("GET", "https://javdb.com/search?q=ABP-616&f=all", {}), 1, 100)
         self.assertNotIn("Cookie", str(caught.exception))
+
+    def test_javdb_transport_uses_supported_chrome_fingerprint_and_peach_network_policy(self):
+        from curl_cffi import CurlOpt
+        from curl_cffi.requests.impersonate import BrowserType
+        from peach import scraping_access
+        from peach.http import CurlCffiTransport
+
+        self.assertIn(scraping_access.JAVDB_IMPERSONATE, BrowserType.__members__)
+        save(self.root, "javdb", {"network": "direct"})
+        transport = SourceTransport(self.root, allow_browser=False)
+        self.addCleanup(transport.close)
+        javdb_transport = transport._transport_for("javdb")
+        self.addCleanup(javdb_transport.close)
+        self.assertIsInstance(javdb_transport, CurlCffiTransport)
+        self.assertEqual(javdb_transport.session.impersonate, scraping_access.JAVDB_IMPERSONATE)
+        self.assertFalse(javdb_transport.session.trust_env)
+        self.assertEqual(javdb_transport.session.curl_options.get(CurlOpt.NOPROXY), "*")
+        self.assertIsInstance(transport._transport_for("dmm"), HttpxTransport)
+
+        save(self.root, "javdb", {"network": "peach"})
+        peach_proxy.save(self.root, {"mode": "proxy", "proxy": "http://127.0.0.1:17890"})
+        proxied = transport._transport_for("javdb")
+        self.addCleanup(proxied.close)
+        self.assertFalse(proxied.session.trust_env)
+        self.assertEqual(proxied.session.proxies.get("all"), "http://127.0.0.1:17890")
+
+    def test_javdb_curl_user_agent_matches_impersonate_major_version(self):
+        import re
+        from curl_cffi.requests.impersonate import BrowserType
+        from peach import scraping_access
+        from peach.user_agent import JAVDB_CURL_USER_AGENT, USER_AGENT
+
+        imp_match = re.fullmatch(r"chrome(\d+)(?:_[a-z]+)?", scraping_access.JAVDB_IMPERSONATE)
+        self.assertIsNotNone(imp_match, scraping_access.JAVDB_IMPERSONATE)
+        self.assertIn(scraping_access.JAVDB_IMPERSONATE, BrowserType.__members__)
+        major = imp_match.group(1)
+        ua_match = re.search(r"Chrome/(\d+)\.0\.0\.0", JAVDB_CURL_USER_AGENT)
+        self.assertIsNotNone(ua_match, JAVDB_CURL_USER_AGENT)
+        self.assertEqual(ua_match.group(1), major, 'curl_cffi impersonate 大版本必须与 JavDB 指纹 UA 大版本一致')
+        self.assertEqual(JAVDB_CURL_USER_AGENT,
+                         re.sub(r"Chrome/\d+\.0\.0\.0", f"Chrome/{major}.0.0.0", USER_AGENT))
+
+        session = scraping_access.curl_client_for(self.root, "javdb", session=False)
+        try:
+            self.assertEqual(session.headers.get("User-Agent"), JAVDB_CURL_USER_AGENT)
+            self.assertEqual(len(session.cookies), 0)
+        finally:
+            session.close()
+
+    def test_javdb_curl_both_pools_override_caller_user_agent_and_keep_cookie_scope(self):
+        from peach.http import CurlCffiTransport
+        from peach.user_agent import JAVDB_CURL_USER_AGENT, USER_AGENT
+
+        save(self.root, "javdb", {"cookie": "_jdb_session=dummy-ua-cookie", "network": "direct"})
+        wall = '<form class="auth-view"><input type="password"></form>'
+        seen_headers = []
+
+        def respond(outbound):
+            cookie = outbound.headers.get("cookie")
+            seen_headers.append((outbound.headers.get("user-agent"), cookie))
+            return httpx.Response(200, text=wall if not cookie else "content")
+
+        created = []
+        with _patched_curl_sessions(respond, created), \
+                patch("peach.scraping_access._JAVDB_ACCOUNT_LIMITER"):
+            transport = SourceTransport(self.root, javdb_account_fallback=True, allow_browser=False)
+            self.addCleanup(transport.close)
+            # 模拟 _fetch 传入整站 USER_AGENT（如 Chrome/153）作为请求头，传输层须覆盖为指纹匹配的 UA。
+            response = transport(HttpRequest("GET", "https://javdb.com/v/restricted", {"User-Agent": USER_AGENT}), 3, 4096)
+            self.assertEqual(response.body, b"content")
+            self.assertEqual(len(seen_headers), 2, '匿名页面先取一次，登录墙后用账号池再试一次')
+            self.assertTrue(all(ua == JAVDB_CURL_USER_AGENT for ua, _cookie in seen_headers), seen_headers)
+            self.assertIsNone(seen_headers[0][1], '匿名池请求不能带账号 Cookie')
+            self.assertIn("_jdb_session=dummy-ua-cookie", seen_headers[1][1])
+            self.assertEqual(len(created[0].cookies), 0)
+            self.assertIn("javdb", transport.transports)
+            self.assertIn("javdb:account", transport.transports)
+            for pool in ("javdb", "javdb:account"):
+                pool_transport = transport.transports[pool]
+                self.assertIsInstance(pool_transport, CurlCffiTransport)
+                self.assertTrue(pool_transport._httpx_errors, f'{pool} 池必须开启 httpx_errors 映射')
+
+            # 非 javdb 来源不被改动 UA，仍走整站 USER_AGENT。
+            non_javdb = []
+            transport.transports["dmm"] = lambda req, _t, _m: (
+                non_javdb.append(req.headers.get("User-Agent")) or HttpResponse(200, {}, b"ok"))
+            transport(HttpRequest("GET", "https://pics.dmm.co.jp/x", {"User-Agent": USER_AGENT}), 1, 100)
+            self.assertEqual(non_javdb, [USER_AGENT])
+
+    def test_javdb_curl_35_and_timeout_do_not_leak_raw_oserror_from_both_pools(self):
+        from curl_cffi.requests.exceptions import CurlError
+        from peach import scraping_access
+
+        save(self.root, "javdb", {"cookie": "_jdb_session=dummy-curl35", "network": "direct"})
+        wall = '<form class="auth-view"><input type="password"></form>'
+        for code in (35, 28):
+            with self.subTest(code=code):
+                def respond(outbound, code=code):
+                    # 匿名请求回登录墙触发账号池后备；账号池请求抛 libcurl 35 / 28 错误。
+                    if not outbound.headers.get("cookie"):
+                        return httpx.Response(200, text=wall)
+                    return CurlError("curl transport failure", code=code)
+
+                with _patched_curl_sessions(respond), \
+                        patch("peach.scraping_access._JAVDB_ACCOUNT_LIMITER"):
+                    transport = SourceTransport(self.root, javdb_account_fallback=True, allow_browser=False)
+                    self.addCleanup(transport.close)
+                    with self.assertRaises(httpx.TransportError) as caught:
+                        transport(HttpRequest("GET", "https://javdb.com/v/restricted", {}), 3, 4096)
+                    self.assertNotIsInstance(caught.exception, OSError)
+                    self.assertFalse(scraping_access.sends_cookie("javdb"))
+
+                # 匿名池自身直接撞 curl 错误同样翻成 httpx.TransportError，不漏裸 OSError。
+                with _patched_curl_sessions(lambda _outbound, code=code: CurlError("curl failure", code=code)):
+                    anon_transport = SourceTransport(self.root, allow_browser=False)
+                    self.addCleanup(anon_transport.close)
+                    with self.assertRaises(httpx.TransportError) as anon_caught:
+                        anon_transport(HttpRequest("GET", "https://javdb.com/", {}), 3, 4096)
+                    self.assertNotIsInstance(anon_caught.exception, OSError)
+
+    def test_javdb_curl_network_failures_use_get_retry_backoff(self):
+        from curl_cffi.requests.exceptions import CurlError
+        from peach import jav_cover_fetch
+
+        for code in (35, 28):
+            with self.subTest(code=code):
+                calls, delays = [], []
+
+                def respond(_outbound, calls=calls, code=code):
+                    calls.append(1)
+                    if len(calls) < 3:
+                        return CurlError("curl transport failure", code=code)
+                    return httpx.Response(200, text="page-ok")
+
+                with _patched_curl_sessions(respond), \
+                        patch.object(jav_cover_fetch, "_sleep_within",
+                                     side_effect=lambda delay, _deadline, delays=delays: delays.append(delay)):
+                    transport = SourceTransport(self.root, allow_browser=False)
+                    self.addCleanup(transport.close)
+                    body = jav_cover_fetch._fetch(
+                        transport, "https://javdb.com/v/Ab12", referer="https://javdb.com/",
+                        limit=4096, deadline=time.monotonic() + 30)
+                self.assertEqual(body, b"page-ok")
+                self.assertEqual(len(calls), 3)
+                self.assertEqual(delays, list(jav_cover_fetch.NETWORK_RETRY_DELAYS[:2]))
+
+        calls, delays = [], []
+
+        def always_fail(_outbound):
+            calls.append(1)
+            return CurlError("tls failed", code=35)
+
+        with _patched_curl_sessions(always_fail), \
+                patch.object(jav_cover_fetch, "_sleep_within",
+                             side_effect=lambda delay, _deadline: delays.append(delay)):
+            transport = SourceTransport(self.root, allow_browser=False)
+            self.addCleanup(transport.close)
+            with self.assertRaises(httpx.TransportError):
+                jav_cover_fetch._fetch(
+                    transport, "https://javdb.com/v/Ab12", referer="https://javdb.com/",
+                    limit=4096, deadline=time.monotonic() + 30)
+        self.assertEqual(delays, list(jav_cover_fetch.NETWORK_RETRY_DELAYS))
+        self.assertEqual(len(calls), len(jav_cover_fetch.NETWORK_RETRY_DELAYS) + 1)
+
+    def test_javdb_curl_http_403_pauses_without_transport_retries(self):
+        from peach import scraping_access
+        created = []
+        with _patched_curl_sessions(lambda _outbound: httpx.Response(403, content=b""), created):
+            transport = SourceTransport(self.root, allow_browser=False)
+            self.addCleanup(transport.close)
+            with self.assertRaises(scraping_access.SourcePaused):
+                transport(HttpRequest("GET", "https://javdb.com/search?q=ABP-616&f=all", {}), 1, 10000)
+        self.assertEqual(len(created), 1)
+        self.assertEqual(len(created[0].calls), 1)
+
+    def test_javdb_curl_account_pool_is_closed_on_cookie_change_and_close(self):
+        save(self.root, "javdb", {"cookie": "_jdb_session=initial"})
+        wall = '<form class="auth-view"><input type="password"></form>'
+        visited = []
+
+        def respond(outbound):
+            cookie = outbound.headers.get("cookie")
+            visited.append(cookie)
+            return httpx.Response(200, text=wall if not cookie else "content")
+
+        created = []
+        with _patched_curl_sessions(respond, created), \
+                patch("peach.scraping_access._JAVDB_ACCOUNT_LIMITER"):
+            transport = SourceTransport(self.root, javdb_account_fallback=True, allow_browser=False)
+            request = HttpRequest("GET", "https://javdb.com/v/Ab12", {})
+            self.assertEqual(transport(request, 3, 4096).body, b"content")
+            self.assertEqual(len(created), 2)
+            self.assertFalse(created[0].closed)
+            self.assertEqual(transport(request, 3, 4096).body, b"content")
+
+            save(self.root, "javdb", {"cookie": "_jdb_session=replacement"})
+            self.assertEqual(transport(request, 3, 4096).body, b"content")
+            self.assertTrue(created[1].closed, "换 Cookie 后旧的账号会话要关掉")
+            self.assertFalse(created[0].closed, "匿名连接池不跟着账号池重建")
+            transport.close()
+            self.assertTrue(all(session.closed for session in created))
+        self.assertEqual(visited[1], "_jdb_session=initial")
+        self.assertEqual(visited[-1], "_jdb_session=replacement")
 
     def test_a_suspended_account_pauses_until_the_page_says_it_resumes(self):
         """账号被临时停用与出口被拦分开：按页面写的恢复时刻停，提示里说停的是账号、换出口没用。"""

@@ -11,7 +11,7 @@ from . import entities, interface_text, wants, web_catalog
 from .catalog_rules import normalise_code_key, tag_cat
 from .genre_decisions import load_genre_decisions
 from .genre_taxonomy import resolve_genre
-from .javdb_public import (MAX_REVIEW_PAGES, PAGE_SIZE, PUBLIC_API, PublicSourceUnavailable,
+from .javdb_public import (MAX_REVIEW_PAGES, PAGE_SIZE, PUBLIC_API, PublicLoginRequired, PublicSourceUnavailable,
                           PublicIdentityAmbiguous, actor_gender, preview_video_url, public_image_url,
                           public_cache_scope, cache_checked_at, cache_error, cache_failure)
 from .jav_discovery_metadata import discovery_metadata
@@ -93,6 +93,12 @@ def _source_cache(handler):
             if errors:
                 payload['cache_stale'] = True
                 payload['message'] = '；'.join(errors)
+                if handler.__name__ == 'q_jav_reviews':
+                    failures = [row['failure'] for row in reads
+                                if isinstance(row['failure'], PublicSourceUnavailable)
+                                and row['key'].startswith(owned)]
+                    if failures:
+                        payload.update(_review_message_fields(failures[0]))
                 if 'warnings' in payload:
                     payload['warnings'].extend(errors)
             return payload
@@ -286,6 +292,16 @@ def _username(name) -> dict:
     return {"username": interface_text.text(f"server:{ANONYMOUS_CODE}"), "username_code": ANONYMOUS_CODE}
 
 
+def _review_message_fields(error: PublicSourceUnavailable) -> dict:
+    """评论面板失败提示的 `message` 与 `message_code`：不用作品资料的 `_UNAVAILABLE` 文案指代评论失败。"""
+    if isinstance(error, PublicLoginRequired) or error.code in (
+            "errors.javdbPublic.unavailable", "errors.javdbPublic.unrecognizedFormat"):
+        return message_fields("errors.javdbPublic.reviewsUnavailable", key="message")
+    if error.code == "errors.javdb.loginRequired":
+        return message_fields("api.feeds.javdbLoginRequired", key="message")
+    return message_fields(error.code, error.params, key="message")
+
+
 @_source_cache
 def q_jav_reviews(contract, args) -> dict:
     code = detail_code(args)
@@ -297,7 +313,7 @@ def q_jav_reviews(contract, args) -> dict:
         else:
             rows = PUBLIC_API.reviews(code, page)
     except PublicSourceUnavailable as error:
-        return {"ok": False, "items": [], "more": False, "message": str(error)}
+        return {"ok": False, "items": [], "more": False, "page": page, **_review_message_fields(error)}
     items = [{"id": str(row.get("id")), **_username(row.get("username")),
               "content": str(row.get("content") or ""), "score": row.get("score"),
               "created_at": str(row.get("created_at") or "")} for row in rows[:PAGE_SIZE] if isinstance(row, dict)]

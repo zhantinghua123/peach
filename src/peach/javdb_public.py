@@ -15,6 +15,7 @@ from contextvars import ContextVar
 from datetime import date, datetime
 from urllib.parse import urlencode, urlsplit
 
+import httpx
 from PIL import Image
 
 from .catalog_rules import normalise_code_key, release_identity, same_release_code
@@ -205,7 +206,7 @@ class PublicHostFailed(PublicSourceUnavailable):
 
 
 class PublicLoginRequired(PublicSourceUnavailable):
-    """接口要求登录（`JWTVerificationError`）。2026-11-10 起搜索与作品资料匿名都回它，评论与磁链仍答。"""
+    """接口拒登（`JWTVerificationError`）或旧 App 协议停用（`UpgradeRequired`），按 `PublicSourceUnavailable` 处理。"""
 
 
 class PublicBudgetExceeded(PublicSourceUnavailable):
@@ -311,7 +312,8 @@ class PublicAPI:
     def page_reader(self, reader):
         """接口要求登录时，搜索与作品资料由 `reader(path)` 读 javdb.com 网页（`sources.javdb.page_reader`）。
 
-        读取由调用方给：网页带用户的 Cookie、按 javdb.com 的主机间隔与来源冷却走，这些都不在本模块。
+        读取由调用方给，进入回退时在 `with_account()` 里带上已保存的 JavDB 会话；
+        javdb.com 的主机间隔与来源冷却由网页传输侧处理，不在本模块。
         没给读取的调用（刮削那一问）照旧报未取得，由它自己的详情页那条路接手（ADR-0160）。
         """
         token = self.page_context.set(reader)
@@ -321,11 +323,11 @@ class PublicAPI:
             self.page_context.reset(token)
 
     def _login_walled(self, ask, path, parse):
-        """搜索与作品资料：接口答就用接口；要求登录时改读网页，评论与磁链不经这里、照常问接口。
+        """搜索与作品资料：接口答就用接口；要求登录或旧协议被拒时改读带已保存会话的网页，评论与磁链不经这里。
 
         网页那一站在冷却或本趟预算用完时（`SourcePaused`）交 `PublicSourcePaused`，沿用旧快照、不往外冒。
         """
-        from .scraping_access import SourcePaused
+        from .scraping_access import SourcePaused, with_account
         from .sources.base import SourceFailure
         if self.clock() >= self.login_until:
             try:
@@ -336,10 +338,12 @@ class PublicAPI:
         if reader is None:
             raise PublicLoginRequired(_UNAVAILABLE)
         try:
-            return parse(reader(path))
+            # 匿名接口已被拒登，搜索页匿名也常回 403 或登录墙；网页回退在 with_account 里带已保存 Cookie。
+            with with_account():
+                return parse(reader(path))
         except SourcePaused as error:
             raise PublicSourcePaused(*relay_args(error)) from error
-        except (OSError, ValueError, TypeError, AttributeError, KeyError, SourceFailure) as error:
+        except (httpx.HTTPError, OSError, ValueError, TypeError, AttributeError, KeyError, SourceFailure) as error:
             raise PublicSourceUnavailable(_UNAVAILABLE) from error
 
     @contextmanager
@@ -453,8 +457,8 @@ class PublicAPI:
             if attempted:
                 raise PublicSourceUnavailable("errors.javdbPublic.sourcePaused")
             raise PublicSourcePaused("errors.javdbPublic.sourcePaused")
-        if isinstance(payload, dict) and payload.get("action") == "JWTVerificationError":
-            # 只停搜索与作品资料：评论与磁链端点匿名仍答，不能跟着整源冷却。
+        if isinstance(payload, dict) and payload.get("action") in ("JWTVerificationError", "UpgradeRequired"):
+            # 拒登与旧 App 协议停用都走登录墙回退；只停搜索与作品资料，不跟着整源冷却评论与磁链。
             self.login_until = self.clock() + LOGIN_SECONDS
             raise PublicLoginRequired(_UNAVAILABLE)
         if not isinstance(payload, dict) or payload.get("success") != 1:
@@ -733,11 +737,39 @@ class PublicAPI:
         return movie
 
     def reviews(self, code: str, page: int, *, refresh=False, movie=None) -> list[dict]:
+        """作品评论（分页 1..MAX_REVIEW_PAGES）。接口拒登且有网页读取器时改读网页评论片段。
+
+        未注入 `page_reader` 时保持原行为抛 `PublicLoginRequired`。网页回退在 `with_account()` 里读，
+        评论片段的来源冷却交 `PublicSourcePaused`，其余解析与传输失败交 `PublicSourceUnavailable`，
+        不往外冒裸 `httpx` 或 `OSError`。
+        """
         if not 1 <= page <= MAX_REVIEW_PAGES:
             raise UserValueError("errors.javdbPublic.reviewPageOutOfRange")
         movie = self._bound_movie(code, movie)
-        return self._cached(f"reviews:{movie['id']}:{page}", lambda:
-                            self._rows(f"/v1/movies/{movie['id']}/reviews", "reviews", {"page": page}),
+
+        def fetch():
+            from .scraping_access import SourcePaused, with_account
+            from .sources.base import FailureReason, SourceFailure
+            from .sources.javdb import page_review_rows
+            try:
+                return self._rows(f"/v1/movies/{movie['id']}/reviews", "reviews", {"page": page})
+            except PublicLoginRequired:
+                reader = self.page_context.get()
+                if reader is None:
+                    raise
+            try:
+                with with_account():
+                    return page_review_rows(code, movie, page, reader)
+            except SourcePaused as error:
+                raise PublicSourcePaused(*relay_args(error)) from error
+            except SourceFailure as error:
+                failure_code = ("errors.javdb.loginRequired" if error.reason == FailureReason.AUTH_REQUIRED
+                                else "errors.javdbPublic.reviewsUnavailable")
+                raise PublicSourceUnavailable(failure_code) from error
+            except (httpx.HTTPError, OSError) as error:
+                raise PublicSourceUnavailable("errors.javdbPublic.reviewsUnavailable") from error
+
+        return self._cached(f"reviews:{movie['id']}:{page}", fetch,
                             released=movie.get('release_date'), refresh=refresh)
 
     def media_movie(self, code: str, *, movie=None) -> dict:
@@ -776,13 +808,19 @@ class PublicAPI:
             rows = self.magnets(code, refresh=refresh, movie=movie)
         except PublicSourceUnavailable as error:
             if isinstance(error, PublicLoginRequired) and self.page_context.get() is not None:
+                from .scraping_access import SourcePaused, with_account
                 from .sources.base import SourceFailure
                 from .sources.javdb import page_resources
                 from .metadata import relay_args
                 try:
-                    return page_resources(code, movie, self.page_context.get(), review_pages=review_pages)
+                    with with_account():
+                        return page_resources(code, movie, self.page_context.get(), review_pages=review_pages)
+                except SourcePaused as page_error:
+                    raise PublicSourcePaused(*relay_args(page_error)) from page_error
                 except SourceFailure as page_error:
                     raise PublicSourceUnavailable(*relay_args(page_error)) from page_error
+                except (httpx.HTTPError, OSError) as page_error:
+                    raise PublicSourceUnavailable("errors.javdbPublic.sourcePaused") from page_error
             rows = []
             magnet_failed = True
             warnings.append(Said("labels.javdbPublic.magnetsUnfetched", error=nested_message(error)))

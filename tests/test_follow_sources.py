@@ -4,6 +4,7 @@
 `fanbox/30917150`、rule34video.com `/models/lazyprocrastinator/`、f95zone
 thread 50685），不是凭记忆构造的形状。测试本身不联网：transport 全部注入。
 """
+import contextlib
 import json
 import hashlib
 import os
@@ -2333,8 +2334,67 @@ class CredentialStoreTests(unittest.TestCase):
 
     def test_unparsable_file_is_an_error(self):
         (self.root / "follow" / "kemono.json").write_text("{oops", encoding="utf-8")
-        with self.assertRaises(CredentialError):
+        with self.assertRaises(CredentialError) as caught:
             self.store.load("kemono")
+        self.assertEqual(caught.exception.code, "errors.followSecrets.unreadable")
+        self.assertIsInstance(caught.exception.__cause__, json.JSONDecodeError)
+
+    def test_non_utf8_file_reports_the_parse_error_code(self):
+        (self.root / "follow" / "kemono.json").write_bytes(b'{"cookie": "\xff\xfe"}')
+        with self.assertRaises(CredentialError) as caught:
+            self.store.load("kemono")
+        self.assertEqual(caught.exception.code, "errors.followSecrets.unreadable")
+
+    @contextlib.contextmanager
+    def _open_raises(self, target: Path, error: OSError):
+        real_open = Path.open
+        resolved_target = target.resolve()
+
+        def fake_open(path_self, *args, **kwargs):
+            if Path(path_self).resolve() == resolved_target:
+                raise error
+            return real_open(path_self, *args, **kwargs)
+
+        with patch.object(Path, "open", fake_open):
+            yield
+
+    def test_permission_denied_reports_read_failure_not_parse_error(self):
+        path = self._write("scraping-javdb", {"cookie": "session=dummy-value"})
+        denied = PermissionError(13, "Permission denied", str(path))
+        with self._open_raises(path, denied):
+            with self.assertRaises(CredentialError) as caught:
+                self.store.load("scraping-javdb")
+            self.assertIsInstance(caught.exception, CredentialError)
+            self.assertEqual(caught.exception.code, "errors.followSecrets.readFailed")
+            self.assertIs(caught.exception.__cause__, denied)
+            self.assertEqual(caught.exception.params, {"provider": "scraping-javdb"})
+            self.assertNotIn("无法解析", str(caught.exception))
+            self.assertIn("权限", str(caught.exception))
+            with self.assertRaises(CredentialError) as described:
+                self.store.describe("scraping-javdb")
+            self.assertEqual(described.exception.code, "errors.followSecrets.readFailed")
+
+    def test_os_io_error_reports_read_failure_not_parse_error(self):
+        path = self._write("kemono", {"api_key": "dummy-key"})
+        with self._open_raises(path, OSError(5, "Input/output error")):
+            with self.assertRaises(CredentialError) as caught:
+                self.store.load("kemono")
+        self.assertEqual(caught.exception.code, "errors.followSecrets.readFailed")
+        self.assertIsInstance(caught.exception.__cause__, OSError)
+
+    def test_unreadable_shared_replica_still_falls_back_to_local_credentials(self):
+        shared_root = Path(self.temporary.name) / "shared"
+        store = CredentialStore(self.root, shared_root=shared_root,
+                                syncable_fields={"kemono": ("api_key",)})
+        self._write("kemono", {"api_key": "local-key", "cookie": "local-cookie"})
+        shared_path = store.shared_path_for("kemono")
+        shared_path.parent.mkdir(parents=True, exist_ok=True)
+        shared_path.write_text('{"api_key": "shared-key"}', encoding="utf-8")
+
+        with self._open_raises(shared_path, PermissionError(13, "Permission denied", str(shared_path))):
+            credential = store.load("kemono")
+        self.assertIsNotNone(credential)
+        self.assertEqual(credential.values["cookie"], "local-cookie")
 
     def test_provider_name_cannot_escape_the_secrets_directory(self):
         for bad in ("../ledger", "a/b", ".hidden"):

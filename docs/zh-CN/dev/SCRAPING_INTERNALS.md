@@ -113,8 +113,8 @@
 
 - 刮削走匿名接口（[ADR-0144](../adr/0144-javdb-scraping-uses-the-anonymous-api.md)），不带 Cookie，与新作页、发现、待找磁链共用 `javdb_public.PUBLIC_API` 一条队；间隔、失败冷却与每问的请求预算都在那里，快照写进生成目录的 `jav-public`。
 - 接口有多个主机（`API_HOSTS`，[ADR-0148](../adr/0148-javdb-api-host-and-signature-fallback.md)），按序使用。一个主机连不上、回非 200 或回的不是 JSON，只冷却这一个，同一请求交给下一家；全部在冷却才整源停。签名常量从网页前端读不到时改用 App 那一套签名与请求参数，过一段时间再回头读网页前端。
-- 接口冷却或要求登录（`JWTVerificationError`）时，刮削那一问改读 javdb.com 搜索页与详情页（[ADR-0160](../adr/0160-javdb-scraping-falls-back-to-detail-pages.md)），按详情页的主机间隔排队；搜索页另有整个进程共用的更长间隔（[ADR-0166](../adr/0166-javdb-background-reads-are-anonymous.md)）。
-- 后台取页默认匿名；收到明确登录墙时在 `with_account()` 里用已保存的会话向原地址重试一次，账号请求与匿名请求用各自的连接池，计入原任务的网络预算并遵守来源冷却（[ADR-0176](../adr/0176-javdb-attended-login-and-account-fallback.md)）。匿名与账号取页共用 `javdb` 这一份冷却记录。
+- 接口冷却、要求登录（`JWTVerificationError`）或旧 App 协议被拒（`UpgradeRequired`）时，后两者按登录墙冷却搜索与作品资料 6 小时并抛 `PublicLoginRequired`（`PublicSourceUnavailable` 的子类），刮削那一问改读 javdb.com 搜索页与详情页（[ADR-0160](../adr/0160-javdb-scraping-falls-back-to-detail-pages.md)），按详情页的主机间隔排队；搜索页另有整个进程共用的更长间隔（[ADR-0166](../adr/0166-javdb-background-reads-are-anonymous.md)）。
+- 后台取页默认匿名；收到明确登录墙时在 `with_account()` 里用已保存的会话向原地址重试一次，账号请求与匿名请求用各自的连接池，计入原任务的网络预算并遵守来源冷却（[ADR-0176](../adr/0176-javdb-attended-login-and-account-fallback.md)）。公开接口触发 `page_reader` 网页回退时也在 `with_account()` 里带已保存会话；未提供 `page_reader` 的调用抛 `PublicLoginRequired` 交调用方处理。评论接口抛 `PublicLoginRequired` 且给了 `page_reader` 时，`reviews` 也改读 `.review-tab` 评论片段（与 `page_resources` 共用作品页核对和跳链校验）；片段回退或资源页回退的失败翻成 `PublicSourceUnavailable` 一族，`q_jav_reviews` 用评论自己的报错码 `errors.javdbPublic.reviewsUnavailable` 或登录提示码 `api.feeds.javdbLoginRequired` 给出 `message` 与 `message_code`、`message_params`（冷却与预算保留暂停码），不用作品资料的 `unavailable` 文案指代评论失败。匿名与账号取页共用 `javdb` 这一份冷却记录。
 - 有替代来源时绕过 JavDB：DMM 片单答得上的女优跳过她的 JavDB 有码页，作品资料取到就固定（[ADR-0167](../adr/0167-less-reliance-on-javdb.md)）。
 
 ### 撞上 403 或验证页之后
@@ -127,7 +127,7 @@
 
 ### 配额与机器人判定分开处理
 
-javdb 的 403 判的是「这个出口发得太快」，是按出口 IP 计的配额，不是指纹识别；所以不给它换 curl_cffi 指纹，换出口只是换一条线路重新计配额，可以做。Cloudflare 与验证墙判的是「你是不是机器人」，绕过它要伪装成另一种客户端，一律放弃，只走本机浏览器（[ADR-0065](../adr/0065-cloudflare-sources-load-in-the-local-browser.md)）。配额本身照守：来源下限不许压，撞 403 整个来源收工，不在封禁期里换着节点连打。
+javdb 网页在 Cloudflare 后面会按 TLS 指纹拦普通 HTTP 客户端，因此 `SourceTransport` 对 `javdb` 用 `curl_cffi` 模拟 Chrome 指纹（`JAVDB_IMPERSONATE`）读取，Cookie 仍只在 `with_account()` 里带上。该指纹会话的请求 `User-Agent` 统一用 `JAVDB_CURL_USER_AGENT`，其 Chrome 大版本与 `JAVDB_IMPERSONATE` 一致（`user_agent.py` 登记；锁定的 `curl_cffi` 版本没有与整站 `USER_AGENT` 大版本相同的 `impersonate` 目标时，整站 `USER_AGENT` 仍保留给 ADR-0060 的 FC2PPV-DB、JAVten 等来源）。带 `cf_clearance` 的 Cookie 若来自其他 Chrome 大版本或不同出口，不保证能通过 Cloudflare 验证；未过验证或回 403/挑战页时按来源现有的挑战冷却、403 冷却与鉴权分档如实上报，提示用户重新登录或更新 Cookie，不承诺贴 Cookie 必过。javdb 的 403 仍按「这个出口发得太快」处理，是按出口 IP 计的配额，换出口只是换一条线路重新计配额。其他来源的 Cloudflare 与验证墙判的是「你是不是机器人」，伪装成另一种客户端的路一律放弃，只走本机浏览器（[ADR-0065](../adr/0065-cloudflare-sources-load-in-the-local-browser.md)）。配额本身照守：来源下限不许压，撞 403 整个来源收工，不在封禁期里换着节点连打。
 
 - 维护者脚本经 `page_cache.Site` 的 `via_proxy` 出网时，HTTPX 只读环境代理，不保证读取系统代理或 PAC；应用路由与实际出口要分开验证。
 - 维护者目录采集对 javdb 的限速与撞墙即停规则见 [维护者采集脚本](../maintain/HARVESTS.md)。
